@@ -1,6 +1,36 @@
 # 用户变更日志
 <!-- 按时间倒序排列，最新修改在最顶部 -->
 
+## v0.1.8 (2026-08-17 ~ 10-12)
+
+### 新增功能
+
+- **教师混合驱动蒸馏模式**：新增 `teacher_driving_mode="mixed"`，每轮 rollout 按 `teacher_driving_ratio` 随机抽取一部分环境由教师策略驱动，其余环境由学生策略驱动；教师动作同时作为所有环境的行为克隆目标
+- **连续学生记忆更新**：混合模式下学生策略始终对全部环境执行前向，即使部分环境由教师动作控制，从而保持 GRU 隐状态连续，避免不同驱动角色切换造成学生时序记忆断裂
+- **教师混合驱动配置**：`RslRlDistillationRunnerCfg` 新增 `teacher_driving_mode` 和 `teacher_driving_ratio`，支持 `"all"`（原有教师全量驱动后切换）与 `"mixed"`（教师、学生按比例混合驱动）两种模式，并对未知模式和越界比例进行参数校验
+- **GRU 深度图蒸馏启用混合驱动**：`Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU` 蒸馏配置启用 `teacher_driving=True`、`teacher_driving_mode="mixed"`、`teacher_driving_ratio=0.15`，训练期间固定保持约 15% 环境由教师驱动
+
+### 修改文件
+
+- `rsl_rl/algorithms/distillation.py` - 新增 `mixed_act()`，合并教师驱动环境与学生驱动环境的动作，并记录教师动作作为训练目标
+- `rsl_rl/runners/distillation_runner.py` - 新增混合驱动模式参数解析与校验、每轮 rollout 重采样教师驱动环境掩码，并按模式分发 rollout 动作计算
+- `source/isaaclab_rl/isaaclab_rl/rsl_rl/distillation_cfg.py` - 新增 `teacher_driving_mode`、`teacher_driving_ratio` 配置项及说明
+- `source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/rsl_rl_distillation_cfg_walk_mid360_depth_10hz_gru.py` - GRU 深度图蒸馏切换为 15% 教师混合驱动
+
+### 配置优化
+
+- **向后兼容**：`teacher_driving_mode` 默认保持 `"all"`、`teacher_driving_ratio` 默认保持 `0.0`，原有教师全量驱动后再切换学生的训练流程无需调整配置
+- **混合比例重采样**：教师驱动环境子集在每个 rollout 开始时重新采样，使不同环境在训练中轮换接受教师修正，同时保持单轮内驱动角色稳定
+- **参数约束**：`teacher_driving_mode` 仅接受 `"all"` 或 `"mixed"`，`teacher_driving_ratio` 必须在 `[0.0, 1.0]` 范围内，错误配置会在 runner 初始化时直接报错
+
+### 文档整理
+
+- `docs/usr_change_log.md` → `docs/更新日志/usr_change_log.md` - 用户变更日志迁移至更新日志目录
+- `docs/usr_todo_list.md` → `docs/更新日志/usr_todo_list.md` - 待办列表迁移至更新日志目录
+- `docs/usr_trained_models.md` → `docs/更新日志/usr_trained_models.md` - 已训练模型记录迁移至更新日志目录
+
+---
+
 ## v0.1.7 (2026-08-10 ~ 08-13)
 
 ### 新增功能
