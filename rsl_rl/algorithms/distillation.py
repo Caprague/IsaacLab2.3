@@ -73,6 +73,11 @@ class Distillation:
 
         self.num_updates = 0
 
+    @staticmethod
+    def _action_error_norm(student_actions: torch.Tensor, teacher_actions: torch.Tensor) -> torch.Tensor:
+        """Compute the per-environment RMS student-teacher action discrepancy."""
+        return torch.sqrt(torch.mean(torch.square(student_actions - teacher_actions), dim=-1, keepdim=True))
+
     def init_storage(
         self,
         training_type: str,
@@ -93,8 +98,15 @@ class Distillation:
 
     def act(self, obs: TensorDict) -> torch.Tensor:
         # Compute the actions
-        self.transition.actions = self.policy.act(obs).detach()
+        self.transition.student_actions = self.policy.act(obs).detach()
         self.transition.privileged_actions = self.policy.evaluate(obs).detach()
+        self.transition.actions = self.transition.student_actions
+        self.transition.teacher_drive_mask = torch.zeros(
+            (self.transition.actions.shape[0], 1), dtype=torch.bool, device=self.transition.actions.device
+        )
+        self.transition.action_error_norm = self._action_error_norm(
+            self.transition.student_actions, self.transition.privileged_actions
+        )
         # Record the observations
         self.transition.observations = obs
         return self.transition.actions
@@ -105,6 +117,11 @@ class Distillation:
             self.transition.actions = self.policy.evaluate(obs).detach()
             # Teacher action is also the training target
             self.transition.privileged_actions = self.transition.actions
+            self.transition.student_actions = torch.zeros_like(self.transition.actions)
+            self.transition.teacher_drive_mask = torch.ones(
+                (self.transition.actions.shape[0], 1), dtype=torch.bool, device=self.transition.actions.device
+            )
+            self.transition.action_error_norm = torch.zeros_like(self.transition.actions[..., :1])
             # Record the student observations
             self.transition.observations = obs
         return self.transition.actions
@@ -126,19 +143,30 @@ class Distillation:
             Merged action tensor of shape ``[num_envs, num_actions]``.
         """
         # Student actions for all environments (keeps student memory continuous)
-        student_actions = self.policy.act(obs).detach()
+        self.transition.student_actions = self.policy.act(obs).detach()
         # Teacher actions for all environments (targets + drivers for masked envs)
-        teacher_actions = self.policy.evaluate(obs).detach()
+        self.transition.privileged_actions = self.policy.evaluate(obs).detach()
         # Merge: teacher drives the masked environments, student drives the rest
-        merged_actions = torch.where(teacher_mask.unsqueeze(-1), teacher_actions, student_actions)
+        self.transition.teacher_drive_mask = teacher_mask.view(-1, 1)
+        self.transition.actions = torch.where(
+            self.transition.teacher_drive_mask,
+            self.transition.privileged_actions,
+            self.transition.student_actions,
+        )
+        self.transition.action_error_norm = self._action_error_norm(
+            self.transition.student_actions, self.transition.privileged_actions
+        )
         # Record the transition
-        self.transition.actions = merged_actions
-        self.transition.privileged_actions = teacher_actions
         self.transition.observations = obs
-        return merged_actions
+        return self.transition.actions
 
     def process_env_step(
-        self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict[str, torch.Tensor]
+        self,
+        obs: TensorDict,
+        rewards: torch.Tensor,
+        dones: torch.Tensor,
+        extras: dict[str, torch.Tensor],
+        terrain_levels: torch.Tensor | None = None,
     ) -> None:
         # Update the normalizers
         self.policy.update_normalization(obs)
@@ -146,6 +174,7 @@ class Distillation:
         # Record the rewards and dones
         self.transition.rewards = rewards
         self.transition.dones = dones
+        self.transition.terrain_level = terrain_levels
         # Record the transition
         self.storage.add_transitions(self.transition)
         self.transition.clear()

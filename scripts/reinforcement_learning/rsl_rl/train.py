@@ -231,8 +231,25 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # NOTE: must run BEFORE the startup-log capture below creates the new run directory,
     # otherwise get_checkpoint_path (default run_dir=".*") would select the empty new run
     # and fail with "No checkpoints ... match 'model_.*.pt'".
-    if agent_cfg.resume or agent_cfg.algorithm.class_name in ("Distillation", "DistillationAlign"):
+    is_distillation = agent_cfg.algorithm.class_name in (
+        "Distillation",
+        "DistillationAlign",
+        "DistillationDaggerAlign",
+    )
+    if agent_cfg.resume:
         resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
+    elif is_distillation:
+        teacher_log_root_path = log_root_path
+        teacher_experiment_name = getattr(agent_cfg, "teacher_experiment_name", None)
+        if teacher_experiment_name:
+            teacher_log_root_path = os.path.abspath(
+                os.path.join("logs", "rsl_rl", teacher_experiment_name)
+            )
+        resume_path = get_checkpoint_path(
+            teacher_log_root_path,
+            agent_cfg.load_run,
+            agent_cfg.load_checkpoint,
+        )
 
     # capture startup stdout/stderr into <log_dir>/train_startup.log for a short window
     startup_tees, startup_log_file = [], None
@@ -291,7 +308,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
     # load the checkpoint
-    if agent_cfg.resume or agent_cfg.algorithm.class_name in ("Distillation", "DistillationAlign"):
+    if agent_cfg.resume or is_distillation:
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
         runner.load(resume_path)

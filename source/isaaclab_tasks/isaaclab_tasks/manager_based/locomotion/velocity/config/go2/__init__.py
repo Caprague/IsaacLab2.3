@@ -144,7 +144,9 @@ gym.register(
     disable_env_checker=True,
     kwargs={
         "env_cfg_entry_point": f"{__name__}.go2_loco_skill_walk_mid360_depth_10hz_gru_cfg:Go2LocomotionSkillEnvCfg",
-        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillPPORunnerCfg",
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillPPORunnerCfg"
+        ),
         "rsl_rl_distillation_cfg_entry_point": f"{agents.__name__}.rsl_rl_distillation_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillDistillationRunnerCfg",
     },
 )
@@ -155,8 +157,49 @@ gym.register(
     disable_env_checker=True,
     kwargs={
         "env_cfg_entry_point": f"{__name__}.go2_loco_skill_walk_mid360_depth_10hz_gru_cfg:Go2LocomotionSkillEnvCfg_Play",
-        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillPPORunnerCfg",
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillPPORunnerCfg"
+        ),
         "rsl_rl_distillation_cfg_entry_point": f"{agents.__name__}.rsl_rl_distillation_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillDistillationRunnerCfg",
+    },
+)
+
+# -------------------------------------------------------------------------------------------------------
+# Skill Walk - Mid360 Depth 10Hz GRU DAgger
+gym.register(
+    id="Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_skill_walk_mid360_depth_10hz_gru_dagger_cfg:Go2LocomotionSkillDaggerEnvCfg"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillPPORunnerCfg"
+        ),
+        "rsl_rl_distillation_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_distillation_dagger_cfg_walk_mid360_depth_10hz_gru:"
+            "UnitreeGo2LocoSkillDaggerDistillationRunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger-Play",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_skill_walk_mid360_depth_10hz_gru_dagger_cfg:"
+            "Go2LocomotionSkillDaggerEnvCfg_Play"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillPPORunnerCfg"
+        ),
+        "rsl_rl_distillation_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_distillation_dagger_cfg_walk_mid360_depth_10hz_gru:"
+            "UnitreeGo2LocoSkillDaggerDistillationRunnerCfg"
+        ),
     },
 )
 

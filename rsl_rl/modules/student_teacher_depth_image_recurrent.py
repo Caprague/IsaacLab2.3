@@ -636,6 +636,39 @@ class StudentTeacherDepthImageRecurrent(nn.Module):
     #  Hidden State Management
     # ═══════════════════════════════════════════════════════════════════════════
 
+    def get_student_hidden_state(self, num_envs: int | None = None, clone: bool = False) -> torch.Tensor:
+        """Return the student GRU hidden state as a concrete tensor.
+
+        Args:
+            num_envs: Number of environments used to initialize a zero state before
+                the first policy call.
+            clone: Whether to clone the returned tensor.
+
+        Returns:
+            Student hidden state of shape ``[num_layers, num_envs, hidden_dim]``.
+        """
+        hidden_state = self.memory_s.hidden_state
+        if hidden_state is None:
+            if num_envs is None:
+                raise ValueError("num_envs is required before the student memory has been initialized.")
+            parameter = next(self.memory_s.parameters())
+            hidden_state = torch.zeros(
+                self.memory_s.rnn.num_layers,
+                num_envs,
+                self.memory_s.rnn.hidden_size,
+                device=parameter.device,
+                dtype=parameter.dtype,
+            )
+        return hidden_state.clone() if clone else hidden_state
+
+    def set_student_hidden_state(self, hidden_state: torch.Tensor) -> None:
+        """Set the student GRU hidden state explicitly.
+
+        Args:
+            hidden_state: Tensor of shape ``[num_layers, num_envs, hidden_dim]``.
+        """
+        self.memory_s.reset(hidden_state=hidden_state)
+
     def get_hidden_states(self) -> tuple[HiddenState, HiddenState]:
         """Get the current hidden states of both student and teacher memory modules.
 

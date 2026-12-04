@@ -12,10 +12,11 @@ from collections import deque
 from tensordict import TensorDict
 
 import rsl_rl
-from rsl_rl.algorithms import Distillation, DistillationAlign
+from rsl_rl.algorithms import Distillation, DistillationAlign, DistillationDaggerAlign
 from rsl_rl.env import VecEnv
 from rsl_rl.modules import StudentTeacher, StudentTeacherRecurrent, StudentTeacherDepthImage, StudentTeacherDepthImageRecurrent
 from rsl_rl.runners import OnPolicyRunner
+from rsl_rl.storage import DaggerReplayBuffer
 from rsl_rl.utils import resolve_obs_groups, store_code_state
 
 
@@ -62,6 +63,28 @@ class DistillationRunner(OnPolicyRunner):
 
         # Create the algorithm
         self.alg = self._construct_algorithm(obs)
+
+        # Optional recurrent DAgger replay
+        self.dagger_cfg = self.cfg.get("dagger_replay")
+        self.dagger_enabled = bool(self.dagger_cfg and self.dagger_cfg.get("enabled", False))
+        self.replay_buffer: DaggerReplayBuffer | None = None
+        uses_dagger_algorithm = isinstance(self.alg, DistillationDaggerAlign)
+        if self.dagger_enabled != uses_dagger_algorithm:
+            raise ValueError(
+                "dagger_replay.enabled and the distillation algorithm must both be configured for DAgger."
+            )
+        if self.dagger_enabled:
+            if self.is_distributed:
+                raise ValueError("DAgger replay currently supports single-GPU training only.")
+            if self.teacher_driving:
+                raise ValueError(
+                    "DAgger replay requires student-driven rollouts. Set teacher_driving=False for standard DAgger."
+                )
+            self.replay_buffer = DaggerReplayBuffer(
+                capacity_sequences=self.dagger_cfg["capacity_sequences"],
+                store_dtype=self.dagger_cfg["store_dtype"],
+                device="cpu",
+            )
 
         # Decide whether to disable logging
         # Note: We only log from the process with rank 0 (main process)
@@ -119,7 +142,20 @@ class DistillationRunner(OnPolicyRunner):
         if resumed_training:
             self.current_learning_iteration = loaded_dict["iter"]
 
+        if self.replay_buffer is not None and self.dagger_cfg.get("load_replay", True):
+            replay_path = os.path.join(os.path.dirname(path), "dagger_replay.pt")
+            if os.path.isfile(replay_path):
+                self.replay_buffer.load_state_dict(torch.load(replay_path, weights_only=False, map_location="cpu"))
+                print(f"[INFO] Loaded DAgger replay buffer from: {replay_path}")
+
         return loaded_dict.get("infos", {})
+
+    def save(self, path: str, infos: dict | None = None) -> None:
+        """Save the model and, when enabled, the separate DAgger replay buffer."""
+        super().save(path, infos)
+        if self.replay_buffer is not None and self.dagger_cfg.get("save_replay", True):
+            replay_path = os.path.join(os.path.dirname(path), "dagger_replay.pt")
+            torch.save(self.replay_buffer.state_dict(), replay_path)
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         # Initialize writer
@@ -155,6 +191,11 @@ class DistillationRunner(OnPolicyRunner):
         tot_iter = start_iter + num_learning_iterations
         for it in range(start_iter, tot_iter):
             start = time.time()
+            rollout_initial_hidden_state = None
+            if self.dagger_enabled:
+                rollout_initial_hidden_state = self.alg.policy.get_student_hidden_state(
+                    num_envs=self.env.num_envs, clone=True
+                ).to(self.device)
             # (Re-)sample the teacher-driven environment mask for mixed mode (per rollout)
             teacher_driving_mask = None
             if self.teacher_driving and self.teacher_driving_mode == "mixed":
@@ -178,12 +219,13 @@ class DistillationRunner(OnPolicyRunner):
                         actions = self.alg.teacher_act(obs)
                     else:
                         actions = self.alg.act(obs)
+                    terrain_levels = self._get_terrain_levels()
                     # Step the environment
                     obs, rewards, dones, extras = self.env.step(actions.to(self.env.device))
                     # Move to device
                     obs, rewards, dones = (obs.to(self.device), rewards.to(self.device), dones.to(self.device))
                     # Process the step
-                    self.alg.process_env_step(obs, rewards, dones, extras)
+                    self.alg.process_env_step(obs, rewards, dones, extras, terrain_levels=terrain_levels)
                     # Book keeping
                     if self.log_dir is not None:
                         if "episode" in extras:
@@ -206,7 +248,21 @@ class DistillationRunner(OnPolicyRunner):
                 start = stop
 
             # Update policy
-            loss_dict = self.alg.update()
+            if self.dagger_enabled:
+                assert self.replay_buffer is not None
+                self.replay_buffer.add_rollout(
+                    rollout=self.alg.storage,
+                    initial_hidden_state=rollout_initial_hidden_state,
+                    keep_sequences=self.dagger_cfg["keep_per_iteration"],
+                    policy_iteration=it,
+                    difficult_ratio=self.dagger_cfg["difficult_ratio"],
+                )
+                loss_dict = self.alg.update(
+                    replay_buffer=self.replay_buffer,
+                    rollout_initial_hidden_state=rollout_initial_hidden_state,
+                )
+            else:
+                loss_dict = self.alg.update()
 
             if it % self.print_interval == 0:
                 total_timesteps = (it + 1) * self.num_steps_per_env * self.env.num_envs
@@ -222,6 +278,19 @@ class DistillationRunner(OnPolicyRunner):
             if self.log_dir is not None and not self.disable_logs:
                 # Log information
                 self.log(locals())
+                if self.dagger_enabled:
+                    self.writer.add_scalar("Dagger/replay_size", len(self.replay_buffer), it)
+                    self.writer.add_scalar("Dagger/replay_sequences_sampled", self.alg.last_replay_sequences, it)
+                    self.writer.add_scalar(
+                        "Dagger/mean_action_error",
+                        self.alg.storage.action_error_norm.mean().item(),
+                        it,
+                    )
+                    self.writer.add_scalar(
+                        "Dagger/teacher_drive_ratio",
+                        self.alg.storage.teacher_drive_mask.float().mean().item(),
+                        it,
+                    )
                 # Save model
                 if it % self.save_interval == 0:
                     self.save(os.path.join(self.log_dir, f"model_{it}.pt"))
@@ -252,6 +321,14 @@ class DistillationRunner(OnPolicyRunner):
             Boolean mask of shape ``[num_envs]``.
         """
         return torch.rand(self.env.num_envs, device=self.device) < self.teacher_driving_ratio
+
+    def _get_terrain_levels(self) -> torch.Tensor | None:
+        """Return current terrain levels when the environment exposes them."""
+        try:
+            terrain_levels = self.env.unwrapped.scene.terrain.terrain_levels
+        except AttributeError:
+            return None
+        return terrain_levels.to(device=self.device, dtype=torch.float32).view(-1, 1)
 
     def _construct_algorithm(self, obs: TensorDict) -> Distillation:
         """Construct the distillation algorithm."""

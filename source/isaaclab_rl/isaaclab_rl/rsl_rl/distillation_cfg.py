@@ -84,6 +84,35 @@ class RslRlDistillationStudentTeacherDepthImageRecurrentCfg(
     """The policy class name. Default is StudentTeacherDepthImageRecurrent."""
 
 
+@configclass
+class RslRlDaggerReplayCfg:
+    """Configuration for recurrent DAgger trajectory replay."""
+
+    enabled: bool = False
+    """Whether to enable DAgger replay collection and training."""
+
+    capacity_sequences: int = 1024
+    """Maximum number of trajectories stored in the replay buffer."""
+
+    keep_per_iteration: int = 128
+    """Number of trajectories retained from each rollout."""
+
+    difficult_ratio: float = 0.5
+    """Fraction of retained trajectories selected by action-error and terrain priority."""
+
+    store_dtype: Literal["float16", "float32"] = "float16"
+    """Storage dtype for floating-point replay observations."""
+
+    priority_ratio: float = 0.5
+    """Fraction of sampled replay trajectories selected by priority."""
+
+    save_replay: bool = True
+    """Whether to save the replay buffer beside periodic model checkpoints."""
+
+    load_replay: bool = True
+    """Whether to restore a replay buffer when one is available."""
+
+
 ############################
 # Algorithm configurations #
 ############################
@@ -129,6 +158,26 @@ class RslRlDistillationAlignAlgorithmCfg(RslRlDistillationAlgorithmCfg):
     """Weight of the privilege latent alignment loss. Default is 1.0."""
 
 
+@configclass
+class RslRlDistillationDaggerAlignAlgorithmCfg(RslRlDistillationAlignAlgorithmCfg):
+    """Configuration for DAgger distillation with recurrent trajectory replay."""
+
+    class_name: str = "DistillationDaggerAlign"
+    """The algorithm class name. Default is DistillationDaggerAlign."""
+
+    replay_sequences_per_update: int = 64
+    """Number of historical trajectories sampled for each update."""
+
+    replay_priority_ratio: float = 0.5
+    """Fraction of replay sequences sampled according to priority."""
+
+    burn_in_steps: int = 10
+    """Number of no-gradient recurrent warm-up steps before replay BPTT."""
+
+    replay_loss_weight: float = 1.0
+    """Loss weight applied to historical replay trajectories."""
+
+
 #########################
 # Runner configurations #
 #########################
@@ -146,6 +195,12 @@ class RslRlDistillationRunnerCfg(RslRlBaseRunnerCfg):
 
     algorithm: RslRlDistillationAlgorithmCfg = MISSING
     """The algorithm configuration."""
+
+    dagger_replay: RslRlDaggerReplayCfg | None = None
+    """Optional recurrent DAgger replay configuration. Defaults to disabled."""
+
+    teacher_experiment_name: str | None = None
+    """Optional experiment directory used only to load the initial teacher checkpoint."""
 
     teacher_driving: bool = False
     """Whether to use teacher driving for data collection (DAgger-style). Default is False."""

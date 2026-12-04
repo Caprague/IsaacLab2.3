@@ -18,9 +18,13 @@ class RolloutStorage:
         def __init__(self) -> None:
             self.observations: TensorDict | None = None
             self.actions: torch.Tensor | None = None
+            self.student_actions: torch.Tensor | None = None
             self.privileged_actions: torch.Tensor | None = None
             self.rewards: torch.Tensor | None = None
             self.dones: torch.Tensor | None = None
+            self.teacher_drive_mask: torch.Tensor | None = None
+            self.action_error_norm: torch.Tensor | None = None
+            self.terrain_level: torch.Tensor | None = None
             self.values: torch.Tensor | None = None
             self.actions_log_prob: torch.Tensor
             self.action_mean: torch.Tensor | None = None
@@ -57,7 +61,13 @@ class RolloutStorage:
 
         # For distillation
         if training_type == "distillation":
+            self.student_actions = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
             self.privileged_actions = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
+            self.teacher_drive_mask = torch.zeros(
+                num_transitions_per_env, num_envs, 1, dtype=torch.bool, device=self.device
+            )
+            self.action_error_norm = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
+            self.terrain_level = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
 
         # For reinforcement learning
         if training_type == "rl":
@@ -88,7 +98,17 @@ class RolloutStorage:
 
         # For distillation
         if self.training_type == "distillation":
+            student_actions = transition.student_actions
+            if student_actions is None:
+                student_actions = transition.actions
+            self.student_actions[self.step].copy_(student_actions)
             self.privileged_actions[self.step].copy_(transition.privileged_actions)
+            if transition.teacher_drive_mask is not None:
+                self.teacher_drive_mask[self.step].copy_(transition.teacher_drive_mask.view(-1, 1))
+            if transition.action_error_norm is not None:
+                self.action_error_norm[self.step].copy_(transition.action_error_norm.view(-1, 1))
+            if transition.terrain_level is not None:
+                self.terrain_level[self.step].copy_(transition.terrain_level.view(-1, 1))
 
         # For reinforcement learning
         if self.training_type == "rl":
@@ -157,6 +177,28 @@ class RolloutStorage:
 
         for i in range(self.num_transitions_per_env):
             yield self.observations[i], self.actions[i], self.privileged_actions[i], self.dones[i]
+
+    def dagger_generator(self) -> Generator:
+        """Yield rollout fields required by DAgger.
+
+        Yields:
+            Observations, executed actions, teacher actions, student actions,
+            dones, teacher-driving masks, action-error norms and terrain levels.
+        """
+        if self.training_type != "distillation":
+            raise ValueError("This function is only available for distillation training.")
+
+        for i in range(self.num_transitions_per_env):
+            yield (
+                self.observations[i],
+                self.actions[i],
+                self.privileged_actions[i],
+                self.student_actions[i],
+                self.dones[i],
+                self.teacher_drive_mask[i],
+                self.action_error_norm[i],
+                self.terrain_level[i],
+            )
 
     # For reinforcement learning with feedforward networks
     def mini_batch_generator(self, num_mini_batches: int, num_epochs: int = 8) -> Generator:
