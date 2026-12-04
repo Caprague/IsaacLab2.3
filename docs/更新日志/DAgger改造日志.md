@@ -80,6 +80,7 @@ python scripts/tools/sync_rsl_rl.py
 | 2026-12-04 | 原 GRU 蒸馏管线恢复 | 已完成 | 恢复 `DistillationAlign + mixed teacher driving 0.15` |
 | 2026-12-04 | 新建独立 DAgger 任务 | 已完成 | 新增独立 task、Stage4 环境入口和 DAgger agent 配置 |
 | 2026-12-04 | 修复 Stage4 边界问题 | 已完成 | DAgger task 默认 `stage4`，无需 Hydra 延迟覆盖 |
+| 2026-12-04 | 新增 DAgger 训练管线总结 | 已完成 | 在 `记录文档/训练管线` 下补充配置、网络、replay、loss 与命令说明 |
 | 待开始 | P1: 纯学生评估 | 待办 | eval env mask、无教师接管、纯学生指标 |
 | 待开始 | P2: 困难轨迹优先采样 | 待办 | action discrepancy、terrain level、priority 采样 |
 | 待开始 | P3: 安全 DAgger | 待办 | 按步教师接管、滞回状态机、恢复轨迹 |
