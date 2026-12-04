@@ -19,7 +19,7 @@ Usage:
 .. code-block:: bash
 
     # Ensure RSL_RL_PATH is set, e.g.:
-    export RSL_RL_PATH=/home/ls_gms/Isaac/IsaacSim5.1/kit/python/lib/python3.11/site-packages
+    export RSL_RL_PATH=/home/ls_gms/Isaac/IsaacSim5.1/kit/python/lib/python3.11/site-packages/rsl_rl
 
     # Run the sync script
     python scripts/tools/sync_rsl_rl.py

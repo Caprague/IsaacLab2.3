@@ -273,13 +273,13 @@ class _TorchPolicyExporterDepthImageRecurrent(torch.nn.Module):
         self.rnn.cpu()
         self.rnn_type = type(self.rnn).__name__.lower()  # 'lstm' or 'gru'
         self.register_buffer("hidden_state", torch.zeros(self.rnn.num_layers, 1, self.rnn.hidden_size))
+        # Register the cell state regardless of the RNN type so the statically
+        # exported reset method can zero both buffers. It is unused for GRUs.
+        self.register_buffer("cell_state", torch.zeros(self.rnn.num_layers, 1, self.rnn.hidden_size))
         if self.rnn_type == "lstm":
-            self.register_buffer("cell_state", torch.zeros(self.rnn.num_layers, 1, self.rnn.hidden_size))
             self.forward = self.forward_lstm
-            self.reset = self.reset_memory
         elif self.rnn_type == "gru":
             self.forward = self.forward_gru
-            self.reset = self.reset_memory
         else:
             raise NotImplementedError(f"Unsupported RNN type: {self.rnn_type}")
         # copy normalizer if exists
@@ -337,12 +337,8 @@ class _TorchPolicyExporterDepthImageRecurrent(torch.nn.Module):
 
     @torch.jit.export
     def reset(self):
-        pass
-
-    def reset_memory(self):
         self.hidden_state[:] = 0.0
-        if hasattr(self, "cell_state"):
-            self.cell_state[:] = 0.0
+        self.cell_state[:] = 0.0
 
     def export(self, path, filename):
         os.makedirs(path, exist_ok=True)
