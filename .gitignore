@@ -17,6 +17,7 @@
 # Project-maintained Go2 assets are stored with Git LFS
 !User/Go2/*.usd
 !User/Go2/*/*.usd
+!User/Go2/*/go2/configuration.usd
 
 # Python
 .DS_Store
