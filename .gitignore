@@ -14,6 +14,10 @@
 **/*.usdc
 **/*.usdz
 
+# Project-maintained Go2 assets are stored with Git LFS
+!User/Go2/*.usd
+!User/Go2/*/*.usd
+
 # Python
 .DS_Store
 **/*.egg-info/

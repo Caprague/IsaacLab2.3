@@ -43,6 +43,7 @@ from isaaclab.terrains.config.rough import SKILL_WALK_PLUS_TERRAINS_HARD_CFG  # 
 ##
 # Pre-defined configs - Unitree Go2
 ##
+from isaaclab_assets.paths import MID360_CSV_PATH  # isort: skip
 from isaaclab_assets.robots.unitree import UNITREE_GO2_MID360_NX_CFG, UNITREE_GO2_SELF_COLIISIONS_CFG  # isort: skip
 
 
@@ -741,9 +742,6 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
     stage: str = "stage1"
     """训练阶段: stage1(低速向前)/stage2(全向移动，基础模型)/stage3(全向移动，mid360模型)/stage4(student训练，启用mid360深度图)"""
 
-    environment: str = "local"
-    """运行环境: "local" (本机) 或 "server" (服务器)"""
-
     use_simple_lidar: bool = True
     """是否使用简化LiDAR模式: True(规则网格模式，训练用)/False(真实CSV模式，测试用)"""
 
@@ -957,16 +955,6 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
         """Stage4: Student训练 - 启用Mid360雷达和深度图观测"""
         self._restore_mid360_config()
 
-        # 路径映射 - 根据environment自动切换
-        paths = {
-            "local": {
-                "mid360_csv": "/home/robot/Isaac/IsaacLab2.3/User/ScanCSV/Mid360/mid360.csv",
-            },
-            "server": {
-                "mid360_csv": "/home/ls_gms/Isaac/IsaacLab2.3/User/ScanCSV/Mid360/mid360.csv",
-            },
-        }
-
         # 基础传感器配置（共享部分）
         base_cfg = {
             "prim_path": "{ENV_REGEX_NS}/Robot/base",
@@ -1027,7 +1015,7 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
             self.scene.head_mid360_scanner = RayCasterLidarCfg(
                 **base_cfg,
                 pattern_cfg=patterns.Mid360PatternCfg(
-                    csv_file_path=paths[self.environment]["mid360_csv"],
+                    csv_file_path=MID360_CSV_PATH,
                     update_frequency_hz=10.0,
                 ),
                 dynamic_pattern=True,
