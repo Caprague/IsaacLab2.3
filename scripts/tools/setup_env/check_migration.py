@@ -58,6 +58,17 @@ def _print_isaaclab_example(stderr: TextIO, project_root: Path) -> None:
     print(f"    export ISAACLAB_PATH={shlex.quote(str(project_root))}", file=stderr)
 
 
+def print_install_examples(stdout: TextIO) -> None:
+    """Print supported project package installation and reinstallation commands."""
+    print("\n功能包安装/重装（按需选择一项）:", file=stdout)
+    print("  ./isaaclab.sh --install rsl_rl    # 仅安装/重装 RSL-RL", file=stdout)
+    print("  ./isaaclab.sh --install rl_games  # 仅安装/重装 RL-Games", file=stdout)
+    print("  ./isaaclab.sh --install skrl      # 仅安装/重装 skrl", file=stdout)
+    print("  ./isaaclab.sh --install sb3       # 仅安装/重装 Stable-Baselines3", file=stdout)
+    print("  ./isaaclab.sh --install none      # 重装项目包，不安装额外 RL 框架", file=stdout)
+    print("  ./isaaclab.sh --install all       # 安装/重装全部 RL 框架", file=stdout)
+
+
 def check_isaacsim_path(
     environment: Mapping[str, str],
     link_path: Path,
@@ -181,10 +192,11 @@ def run_migration_checks(
     isaaclab_ok = check_isaaclab_path(environment, project_root, output, error_output)
     if isaacsim_ok and isaaclab_ok:
         print("[OK] 迁移路径检查通过。", file=output)
-        return True
+    else:
+        print("[ERROR] 迁移路径检查未通过，请根据上方提示修正。", file=error_output)
 
-    print("[ERROR] 迁移路径检查未通过，请根据上方提示修正。", file=error_output)
-    return False
+    print_install_examples(output)
+    return isaacsim_ok and isaaclab_ok
 
 
 def main() -> int:

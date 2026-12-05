@@ -57,6 +57,12 @@ def test_migration_checks_create_symlink_and_validate_both_paths(tmp_path):
     assert link_path.resolve() == isaacsim_root.resolve()
     assert "[OK] 已创建 _isaac_sim" in stdout.getvalue()
     assert stderr.getvalue() == ""
+    assert "./isaaclab.sh --install rsl_rl" in stdout.getvalue()
+    assert "./isaaclab.sh --install rl_games" in stdout.getvalue()
+    assert "./isaaclab.sh --install skrl" in stdout.getvalue()
+    assert "./isaaclab.sh --install sb3" in stdout.getvalue()
+    assert "./isaaclab.sh --install none" in stdout.getvalue()
+    assert "./isaaclab.sh --install all" in stdout.getvalue()
 
 
 def test_migration_checks_reject_wrong_isaacsim_version(tmp_path):
