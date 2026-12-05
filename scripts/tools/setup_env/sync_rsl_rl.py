@@ -3,26 +3,29 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Sync local ``rsl_rl/`` directory to the path specified by ``RSL_RL_PATH``.
+"""Sync the local ``rsl_rl/`` directory to an Isaac Sim Python environment.
 
 This script copies the project-managed RSL RL library code to the Isaac Sim
 Python environment on the training host, ensuring the training algorithm
 library stays in sync with the project repository.
 
 Behavior:
-    - If ``RSL_RL_PATH`` does not exist, the directory is created before syncing.
-    - If ``RSL_RL_PATH`` already exists, all contents are removed and replaced
+    - ``--target`` takes precedence over all automatic path resolution.
+    - Otherwise, ``RSL_RL_PATH`` is used when it is set.
+    - Otherwise, the script searches ``ISAACSIM_PATH`` for a unique RSL RL package.
+    - If the target does not exist, the directory is created before syncing.
+    - If the target already exists, all contents are removed and replaced
       with a fresh copy, eliminating any drift.
 
 Usage:
 
 .. code-block:: bash
 
-    # Ensure RSL_RL_PATH is set, e.g.:
-    export RSL_RL_PATH=/home/ls_gms/Isaac/IsaacSim5.1/kit/python/lib/python3.11/site-packages/rsl_rl
+    # Option 1: let the script discover rsl_rl under ISAACSIM_PATH.
+    export ISAACSIM_PATH=/home/ls_gms/Isaac/IsaacSim5.1
 
     # Run the sync script
-    python scripts/tools/sync_rsl_rl.py
+    python scripts/tools/setup_env/sync_rsl_rl.py
 """
 
 from __future__ import annotations
@@ -31,7 +34,9 @@ import argparse
 import os
 import shutil
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TextIO
 
 
 def parse_args() -> argparse.Namespace:
@@ -41,7 +46,7 @@ def parse_args() -> argparse.Namespace:
         Parsed arguments.
     """
     parser = argparse.ArgumentParser(
-        description="Sync the local rsl_rl/ directory to the RSL_RL_PATH target.",
+        description="Sync the local rsl_rl/ directory to an Isaac Sim rsl_rl package.",
     )
     parser.add_argument(
         "--source",
@@ -56,10 +61,7 @@ def parse_args() -> argparse.Namespace:
         "--target",
         type=str,
         default=None,
-        help=(
-            "Target path to sync to. Overrides the RSL_RL_PATH environment variable. "
-            "If neither is set, the script will exit with an error."
-        ),
+        help=("Target path to sync to. Overrides RSL_RL_PATH and ISAACSIM_PATH discovery."),
     )
     parser.add_argument(
         "--dry-run",
@@ -84,40 +86,103 @@ def resolve_source_dir(script_path: Path) -> Path:
     Raises:
         FileNotFoundError: If the source directory does not exist.
     """
-    # scripts/tools/sync_rsl_rl.py -> project root is two levels up
-    project_root = script_path.parent.parent.parent
-    source_dir = project_root / "rsl_rl"
-    if not source_dir.is_dir():
-        raise FileNotFoundError(
-            f"Source directory not found: {source_dir}\n"
-            "Please ensure the 'rsl_rl/' folder exists at the project root."
-        )
-    return source_dir
+    for parent in script_path.parents:
+        source_dir = parent / "rsl_rl"
+        if source_dir.is_dir():
+            return source_dir
+    raise FileNotFoundError(
+        "Source directory not found in any parent of the sync script.\n"
+        "Please ensure the 'rsl_rl/' folder exists at the project root or use --source <path>."
+    )
 
 
-def resolve_target_dir(target_override: str | None) -> Path:
-    """Resolve the target directory from CLI argument or environment variable.
+def _is_rsl_rl_package(path: Path) -> bool:
+    """Return whether a directory has the expected RSL RL package structure."""
+    return (path / "__init__.py").is_file() and ((path / "runners").is_dir() or (path / "algorithms").is_dir())
+
+
+def discover_rsl_rl_dirs(isaacsim_path: Path) -> list[Path]:
+    """Search an Isaac Sim installation for valid ``rsl_rl`` package directories.
+
+    Args:
+        isaacsim_path: Root directory of the Isaac Sim installation.
+
+    Returns:
+        Sorted unique candidate directories.
+
+    Raises:
+        NotADirectoryError: If ``isaacsim_path`` is not a directory.
+    """
+    isaacsim_root = isaacsim_path.expanduser().resolve()
+    if not isaacsim_root.is_dir():
+        raise NotADirectoryError(f"ISAACSIM_PATH is not a directory: {isaacsim_root}")
+
+    candidates: set[Path] = set()
+    for current_dir, directory_names, _ in os.walk(isaacsim_root, topdown=True, followlinks=False):
+        current_path = Path(current_dir)
+        directory_names[:] = [
+            name for name in directory_names if name not in {".git", ".venv", "__pycache__", "node_modules"}
+        ]
+        if current_path.name == "rsl_rl" and _is_rsl_rl_package(current_path):
+            candidates.add(current_path.resolve())
+            directory_names[:] = []
+
+    return sorted(candidates)
+
+
+def resolve_target_dir(
+    target_override: str | None,
+    environment: Mapping[str, str] | None = None,
+    stdout: TextIO | None = None,
+) -> Path:
+    """Resolve the target directory from CLI, environment, or Isaac Sim discovery.
 
     Args:
         target_override: Explicit target path from ``--target`` argument.
+        environment: Environment variables to inspect. Defaults to ``os.environ``.
+        stdout: Stream used to explain automatic target discovery.
 
     Returns:
         Resolved target directory path.
 
     Raises:
-        ValueError: If neither ``--target`` nor ``RSL_RL_PATH`` is set, or if
+        ValueError: If no target can be resolved, candidates are ambiguous, or
             the resolved target's last path component is not ``rsl_rl``.
+        NotADirectoryError: If ``ISAACSIM_PATH`` does not point to a directory.
     """
+    env = os.environ if environment is None else environment
+    output = sys.stdout if stdout is None else stdout
+
     if target_override:
         target = Path(target_override)
     else:
-        rsl_rl_path = os.environ.get("RSL_RL_PATH")
-        if not rsl_rl_path:
-            raise ValueError(
-                "Target path is not specified.\n"
-                "Set the RSL_RL_PATH environment variable, or use --target <path>."
+        rsl_rl_path = env.get("RSL_RL_PATH", "").strip()
+        if rsl_rl_path:
+            target = Path(rsl_rl_path)
+        else:
+            isaacsim_path = env.get("ISAACSIM_PATH", "").strip()
+            if not isaacsim_path:
+                raise ValueError(
+                    "Target path is not specified.\n"
+                    "Use --target <path>, set RSL_RL_PATH, or set ISAACSIM_PATH so the script can discover rsl_rl."
+                )
+
+            candidates = discover_rsl_rl_dirs(Path(isaacsim_path))
+            if not candidates:
+                raise ValueError(f"No valid rsl_rl package found under ISAACSIM_PATH: {Path(isaacsim_path).resolve()}")
+            if len(candidates) > 1:
+                candidate_list = "\n".join(f"  - {candidate}" for candidate in candidates)
+                raise ValueError(
+                    "Multiple rsl_rl packages were found under ISAACSIM_PATH; use --target to choose one:\n"
+                    f"{candidate_list}"
+                )
+
+            target = candidates[0]
+            print(
+                "[INFO] RSL_RL_PATH/--target 未设置；已从 ISAACSIM_PATH 自动发现 RSL RL 库，"
+                f"将使用该路径作为同步目标: {target}",
+                file=output,
             )
-        target = Path(rsl_rl_path)
 
     # Safety check: the last folder in the path must be "rsl_rl"
     if target.name != "rsl_rl":
@@ -143,11 +208,7 @@ def _ignore_patterns(directory: str, filenames: list[str]) -> list[str]:
     """
     ignored = []
     for name in filenames:
-        if name == "__pycache__":
-            ignored.append(name)
-        elif name.endswith(".pyc"):
-            ignored.append(name)
-        elif name.endswith(".pyo"):
+        if name == "__pycache__" or name.endswith((".pyc", ".pyo")):
             ignored.append(name)
     return ignored
 
@@ -174,7 +235,7 @@ def sync_rsl_rl(source_dir: Path, target_dir: Path, dry_run: bool = False) -> No
 
     Args:
         source_dir: Path to the local ``rsl_rl/`` source directory.
-        target_dir: Path to sync to (value of ``RSL_RL_PATH``).
+        target_dir: Resolved RSL RL package path to synchronize.
         dry_run: If True, only preview the operation.
     """
     print(f"Source : {source_dir}")
@@ -190,9 +251,7 @@ def sync_rsl_rl(source_dir: Path, target_dir: Path, dry_run: bool = False) -> No
             print("Directory created.")
     else:
         if not target_dir.is_dir():
-            raise RuntimeError(
-                f"Target path exists but is not a directory: {target_dir}"
-            )
+            raise RuntimeError(f"Target path exists but is not a directory: {target_dir}")
         print(f"\nTarget exists. Clearing all contents in: {target_dir}")
         if not dry_run:
             clear_directory(target_dir)
@@ -224,7 +283,7 @@ def main() -> None:
 
         sync_rsl_rl(source_dir, target_dir, dry_run=args.dry_run)
 
-    except (ValueError, FileNotFoundError, RuntimeError) as e:
+    except (OSError, ValueError, FileNotFoundError, RuntimeError) as e:
         print(f"\nError: {e}", file=sys.stderr)
         sys.exit(1)
 

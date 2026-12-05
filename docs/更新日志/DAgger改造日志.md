@@ -6,7 +6,7 @@
 > **项目内 RSL-RL 工作库**: `/home/robot/Isaac/IsaacLab2.3/rsl_rl`
 > **本机 RSL-RL 实际使用路径**: `/home/robot/Isaac/IsaacSim5.1/kit/python/lib/python3.11/site-packages/rsl_rl`
 > **RSL-RL 改造前快照**: `/home/robot/Isaac/rsl_rl_backups/pre_dagger_20261204_98d5b2b7/rsl_rl`
-> **同步脚本**: `/home/robot/Isaac/IsaacLab2.3/scripts/tools/sync_rsl_rl.py`
+> **同步脚本**: `/home/robot/Isaac/IsaacLab2.3/scripts/tools/setup_env/sync_rsl_rl.py`
 
 ---
 
@@ -45,8 +45,8 @@ HEAD:   98d5b2b7db489340adb15034d8d6598ec337d86b
 
 1. 项目内 `/home/robot/Isaac/IsaacLab2.3/rsl_rl` 是本项目维护的 RSL-RL 工作库；
 2. 所有 RSL-RL 底层改造先在此工作库完成；
-3. 改造和静态检查完成后，通过 `scripts/tools/sync_rsl_rl.py` 同步；
-4. 同步目标由 `RSL_RL_PATH` 指定；
+3. 改造和静态检查完成后，通过 `scripts/tools/setup_env/sync_rsl_rl.py` 同步；
+4. 同步目标优先使用 `--target`，其次使用 `RSL_RL_PATH`，否则从 `ISAACSIM_PATH` 自动发现唯一的 `rsl_rl` 包；
 5. 同步脚本会清空目标目录内容后重新复制，因此每次同步前必须确认目标路径以 `rsl_rl` 结尾；
 6. 不在 Isaac Sim `site-packages` 中原位手工修改。
 
@@ -54,8 +54,8 @@ HEAD:   98d5b2b7db489340adb15034d8d6598ec337d86b
 
 ```bash
 export RSL_RL_PATH=/home/robot/Isaac/IsaacSim5.1/kit/python/lib/python3.11/site-packages/rsl_rl
-python scripts/tools/sync_rsl_rl.py --dry-run
-python scripts/tools/sync_rsl_rl.py
+python scripts/tools/setup_env/sync_rsl_rl.py --dry-run
+python scripts/tools/setup_env/sync_rsl_rl.py
 ```
 
 ---

@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TextIO
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 """Path to the current Isaac Lab project."""
 
 ISAACSIM_LINK = PROJECT_ROOT / "_isaac_sim"

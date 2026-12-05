@@ -10,7 +10,7 @@ import io
 import sys
 from pathlib import Path
 
-CHECK_MODULE_FILE = Path(__file__).resolve().parents[1] / "check_migration.py"
+CHECK_MODULE_FILE = Path(__file__).resolve().parents[1] / "setup_env" / "check_migration.py"
 MODULE_SPEC = importlib.util.spec_from_file_location("check_migration", CHECK_MODULE_FILE)
 assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
 check_migration = importlib.util.module_from_spec(MODULE_SPEC)
