@@ -863,9 +863,9 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
         )
 
     def _apply_stage2_config(self):
-        """Stage2: 基础训练 - 全向移动（Stage1模型设定 + Stage3全向移动命令参数）"""
-        # === 模型切换：Stage2 继续使用基础 Go2 模型（与 Stage1 一致）===
-        self.scene.robot = UNITREE_GO2_SELF_COLIISIONS_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+        """Stage2: deployment-morphology teacher with omnidirectional commands."""
+        # Match the deployment morphology: Mid360 head and bracket without Orin NX.
+        self.scene.robot = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
 
         # === 命令：全向移动（与 Stage3 学生一致）===
         self._apply_omnidirectional_commands()

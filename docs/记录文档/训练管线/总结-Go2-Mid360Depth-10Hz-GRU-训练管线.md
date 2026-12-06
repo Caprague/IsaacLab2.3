@@ -28,7 +28,7 @@
 | 阶段 | 内容 | 备注 |
 |------|------|------|
 | Stage1 | 低速向前，基础 Go2 模型，严格奖励 | 教师 PPO |
-| Stage2 | 全向移动，基础模型 | 教师 PPO |
+| Stage2 | 全向移动，简化 Mid360 Go2（无 Orin NX） | 教师 PPO，与 Stage3 学生形态一致 |
 | Stage3 | 简化 Mid360 Go2（无 Orin NX），深度图学生蒸馏 | 学生训练 |
 
 Stage3 使用 `UNITREE_GO2_MID360_CFG`，其 USD 参数完整继承
@@ -143,7 +143,7 @@ total_loss = behavior_loss
 ```
 Stage1（基础 Go2，低速前进 PPO）
    │
-Stage2（基础 Go2，全向移动 PPO，ActorCriticScan）
+Stage2（简化 Mid360 Go2，全向移动 PPO，ActorCriticScan）
    │ Stage2 teacher checkpoint
    ▼
 Stage3（简化 Mid360 Go2，DistillationAlign 学生蒸馏）
