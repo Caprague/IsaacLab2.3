@@ -22,8 +22,8 @@ class UnitreeGo2LocoSkillDaggerDistillationRunnerCfg(RslRlDistillationRunnerCfg)
     experiment_name = "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger"
     teacher_experiment_name = "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU"
 
-    # RTX 4090 24 GB profile: shorter rollouts and a smaller replay working set.
-    num_steps_per_env = 64
+    # Keep the live-training profile aligned with standard Stage3 distillation.
+    num_steps_per_env = 120
     max_iterations = 8001
     teacher_driving = False
     dagger_replay = RslRlDaggerReplayCfg(
@@ -55,15 +55,15 @@ class UnitreeGo2LocoSkillDaggerDistillationRunnerCfg(RslRlDistillationRunnerCfg)
         teacher_recurrent=False,
     )
     algorithm = RslRlDistillationDaggerAlignAlgorithmCfg(
-        num_learning_epochs=1,
+        num_learning_epochs=2,
         learning_rate=1.0e-3,
-        gradient_length=8,
+        gradient_length=10,
         optimizer="adam",
         loss_type="mse",
         align_weight_depth=1.0,
         align_weight_privilege=1.0,
         replay_sequences_per_update=32,
         replay_priority_ratio=0.5,
-        burn_in_steps=8,
+        burn_in_steps=16,
         replay_loss_weight=1.0,
     )

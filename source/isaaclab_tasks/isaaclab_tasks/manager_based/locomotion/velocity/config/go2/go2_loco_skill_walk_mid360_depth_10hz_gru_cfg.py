@@ -446,7 +446,7 @@ class EventCfg:
         mode="startup",
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names="base"),
-            "mass_distribution_params": (-1.0, 3.0),
+            "mass_distribution_params": (-1.0, 2.0),
             "operation": "add",
         },
     )
@@ -458,7 +458,7 @@ class EventCfg:
             "com_range": {
                 "x": (-0.05, 0.05),
                 "y": (-0.03, 0.03),
-                "z": (-0.00, 0.12),
+                "z": (-0.00, 0.06),
             },
         },
     )
@@ -685,7 +685,7 @@ class RewardsCfg:
     feet_contact_force = RewTerm(
         func=mdp.contact_forces,
         weight=-0.08,
-        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"), "threshold": 100.0},
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"), "threshold": 120.0},
     )
     # 接触惩罚 [姿态]
     undesired_contacts_thigh = RewTerm(
@@ -861,60 +861,16 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
         # === 命令：全向移动（与 Stage3 学生一致）===
         self._apply_omnidirectional_commands()
 
-        # === push_jump: 推动帮助机器人脱离卡住状态（与 Stage1 一致）===
-        self.events.push_jump = EventTerm(
-            func=mdp.push_when_still_stucked_random,
-            mode="interval",
-            interval_range_s=(1.0, 2.0),
-            params={
-                "command_name": "base_velocity",
-                "stucked_counter_cnt": 3,
-                "push_vel_range": {
-                    "x": (0.75, 1.5),
-                    "y": (0.0, 0.0),
-                    "z": (0.75, 1.5),
-                    "roll": (0.0, 0.0),
-                    "pitch": (0.0, 0.0),
-                    "yaw": (0.0, 0.0),
-                },
-                "lin_diff_threshold": 0.3,
-                "ang_diff_threshold": 0.5,
-            },
-        )
-
-    def _apply_simplified_mid360_config(self):
-        """Apply the repaired Mid360 morphology and Stage3 rewards."""
+    def _apply_stage3_robot_config(self):
+        """Use the repaired Mid360 morphology while retaining Stage2 MDP settings."""
         self.scene.robot = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
 
-        # === 奖励函数：恢复 mid360 特有值（当前版本设定） ===
-        self.rewards.feet_slide = RewTerm(
-            func=mdp.feet_slide, weight=-0.075,
-            params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
-                    "asset_cfg": SceneEntityCfg("robot", body_names=".*_foot")},
-        )
-        self.rewards.feet_stumble = RewTerm(
-            func=mdp.feet_stumble, weight=-0.05,
-            params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot")},
-        )
-        self.rewards.flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-2.5)
-        self.rewards.feet_contact_force = RewTerm(
-            func=mdp.contact_forces,
-            weight=-0.16,
-            params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"), "threshold": 120.0},
-        )
-        # The repaired model merges the head assembly into `base`.
-        self.rewards.undesired_contacts_head = None
-
-        # Stage3 base load randomization.
-        self.events.random_base_com.params["com_range"]["z"] = (0.00, 0.06)
-        self.events.add_base_mass.params["mass_distribution_params"] = (-1.0, 1.0)
-
-        # 命令配置 - 全向移动
+        # Stage3 is distillation only; rewards and randomizations remain identical to Stage2.
         self._apply_omnidirectional_commands()
 
     def _apply_stage3_config(self):
         """Stage3: Student训练 - 简化Mid360模型和深度图观测。"""
-        self._apply_simplified_mid360_config()
+        self._apply_stage3_robot_config()
 
         # 基础传感器配置（共享部分）
         base_cfg = {

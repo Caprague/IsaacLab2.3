@@ -18,9 +18,7 @@ class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlDistillationRunnerCfg):
 
     num_steps_per_env = 120
     max_iterations = 8001
-    teacher_driving = True
-    teacher_driving_mode = "mixed"
-    teacher_driving_ratio = 0.15
+    teacher_driving = False
     save_interval = 250
     experiment_name = "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU"
     obs_groups = {

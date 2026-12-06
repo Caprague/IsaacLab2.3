@@ -36,6 +36,21 @@ Stage1/Stage2/Stage3 均使用 `UNITREE_GO2_MID360_CFG`。该配置指向修复�
 Mid360 和支架合并进 `base`，并采用质量中性替换策略。蒸馏和 DAgger 训练会
 校验教师 checkpoint 元数据中的 `env_stage == "stage2"`。
 
+阶段职责：
+
+| 项目 | Stage1 | Stage2 | Stage3 |
+|------|--------|--------|--------|
+| 训练类型 | 教师 PPO | 教师 PPO | 学生蒸馏 |
+| `push_jump` 脱困推力 | 启用 | 禁用 | 禁用 |
+| `push_robot` 随机推力 | 启用 | 启用 | 启用 |
+| 奖励配置 | 基础配置 | 基础配置 | 与 Stage2 相同 |
+| 质量/COM 随机化 | 基础配置 | 基础配置 | 与 Stage2 相同 |
+| Mid360 深度观测 | 无 | 无 | 有 |
+
+Stage3 不再使用原三阶段方案中教师 Mid360 阶段的特殊奖励和负载随机化覆盖；
+其环境奖励、事件和随机化直接沿用 Stage2，只增加学生蒸馏所需的
+`proprioception_noised` 与 `mid360_depth` 观测。
+
 ### 2.2 观测组与维度
 
 | 组 | 用途 | 维度 |
@@ -134,7 +149,7 @@ total_loss = behavior_loss
 | `gradient_length` | 10（BPTT） |
 | `num_learning_epochs` / lr | 2 / 1e-3 |
 | `align_weight_depth` / `align_weight_privilege` | 1.0 / 1.0 |
-| `teacher_driving` | False（可选） |
+| `teacher_driving` | False（全部学生驱动） |
 | rnn | gru，hidden 256，1 层，`teacher_recurrent=False` |
 
 ---

@@ -20,6 +20,14 @@ UNITREE_CONFIG = PROJECT_ROOT / "source/isaaclab_assets/isaaclab_assets/robots/u
 TASK_REGISTRY = (
     PROJECT_ROOT / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/__init__.py"
 )
+STAGE3_AGENT = (
+    PROJECT_ROOT / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/"
+    "rsl_rl_distillation_cfg_walk_mid360_depth_10hz_gru.py"
+)
+DAGGER_AGENT = (
+    PROJECT_ROOT / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/"
+    "rsl_rl_distillation_dagger_cfg_walk_mid360_depth_10hz_gru.py"
+)
 
 
 def test_gru_stage_mapping_uses_stage3_for_student_distillation():
@@ -75,8 +83,8 @@ def test_all_stages_use_repaired_mid360_morphology():
     """All teacher and student stages use the repaired Mid360 asset without head-link dependencies."""
     source = GRU_CONFIG.read_text(encoding="utf-8")
     stage1_block = source.split("def _apply_stage1_config", 1)[1].split("def _apply_omnidirectional_commands", 1)[0]
-    stage2_block = source.split("def _apply_stage2_config", 1)[1].split("def _apply_simplified_mid360_config", 1)[0]
-    stage3_block = source.split("def _apply_simplified_mid360_config", 1)[1].split("def _apply_stage3_config", 1)[0]
+    stage2_block = source.split("def _apply_stage2_config", 1)[1].split("def _apply_stage3_robot_config", 1)[0]
+    stage3_block = source.split("def _apply_stage3_robot_config", 1)[1].split("def _apply_stage3_config", 1)[0]
 
     assert "UNITREE_GO2_MID360_CFG.replace" in stage1_block
     assert "UNITREE_GO2_MID360_CFG.replace" in stage2_block
@@ -85,3 +93,54 @@ def test_all_stages_use_repaired_mid360_morphology():
     assert 'body_names="head_mid360"' not in source
     assert "{ENV_REGEX_NS}/Robot/base/HeadMid360Loader" in source
     assert "{ENV_REGEX_NS}/Robot/base/HeadMid360" in source
+
+
+def test_only_stage1_uses_stuck_assistance_push():
+    """Stage1 retains push_jump; Stage2 and Stage3 use the standard random push only."""
+    source = GRU_CONFIG.read_text(encoding="utf-8")
+    stage1_block = source.split("def _apply_stage1_config", 1)[1].split("def _apply_omnidirectional_commands", 1)[0]
+    stage2_block = source.split("def _apply_stage2_config", 1)[1].split("def _apply_stage3_robot_config", 1)[0]
+    stage3_block = source.split("def _apply_stage3_robot_config", 1)[1].split("def _apply_stage3_config", 1)[0]
+
+    assert "self.events.push_jump = EventTerm" in stage1_block
+    assert "push_jump" not in stage2_block
+    assert "push_jump" not in stage3_block
+
+
+def test_stage3_distillation_preserves_stage2_mdp_settings():
+    """Stage3 changes observations/sensors but retains the teacher rewards and randomizations."""
+    source = GRU_CONFIG.read_text(encoding="utf-8")
+    stage3_block = source.split("def _apply_stage3_robot_config", 1)[1].split("def _apply_stage3_config", 1)[0]
+
+    assert "self.rewards." not in stage3_block
+    assert "self.events." not in stage3_block
+    assert "self._apply_omnidirectional_commands()" in stage3_block
+
+
+def test_stage3_is_fully_student_driven():
+    """Standard Stage3 distillation does not mix teacher-driven environments into rollouts."""
+    source = STAGE3_AGENT.read_text(encoding="utf-8")
+
+    assert "teacher_driving = False" in source
+    assert "teacher_driving_mode" not in source
+    assert "teacher_driving_ratio" not in source
+
+
+def test_dagger_shared_training_profile_matches_stage3():
+    """DAgger keeps replay, but its live training profile matches Stage3 distillation."""
+    stage3_source = STAGE3_AGENT.read_text(encoding="utf-8")
+    dagger_source = DAGGER_AGENT.read_text(encoding="utf-8")
+
+    for expected in (
+        "num_steps_per_env = 120",
+        "num_learning_epochs=2",
+        "gradient_length=10",
+        "learning_rate=1.0e-3",
+        'loss_type="mse"',
+        "align_weight_depth=1.0",
+        "align_weight_privilege=1.0",
+    ):
+        assert expected in stage3_source
+        assert expected in dagger_source
+
+    assert "burn_in_steps=16" in dagger_source

@@ -302,10 +302,14 @@ replay_loss_weight
 | `loss_type` | MSE |
 | `align_weight_depth` | `1.0` |
 | `align_weight_privilege` | `1.0` |
-| `replay_sequences_per_update` | `64` |
+| `replay_sequences_per_update` | `32` |
 | `replay_priority_ratio` | `0.5` |
-| `burn_in_steps` | `10` |
+| `burn_in_steps` | `16` |
 | `replay_loss_weight` | `1.0` |
+
+DAgger 的 live rollout 参数已与普通 Stage3 `DistillationAlign` 对齐：
+`num_steps_per_env=120`、`num_learning_epochs=2`、`gradient_length=10`。
+Replay 容量、采样数量、burn-in 和 FP16 存储属于 DAgger 专属参数。
 
 ### 7.3 Hidden State 隔离
 
