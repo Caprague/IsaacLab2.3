@@ -853,7 +853,9 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
         )
 
     def _apply_omnidirectional_commands(self):
-        """应用全向移动命令配置（Stage2 教师和 Stage3 学生共用）"""
+        """Apply Stage2 teacher commands: 75% velocity-facing and 25% mixed-heading."""
+        # World-command environments turn toward their horizontal velocity vector.
+        # The remaining body-frame environments retain sampled auxiliary headings.
         self.commands.base_velocity.rel_vel_world_envs = 0.75
         self.commands.base_velocity.ranges = mdp.UniformVelocityCommandCfgUser.Ranges(
             lin_vel_x=(-1.0, 1.0), lin_vel_y=(-1.0, 1.0),

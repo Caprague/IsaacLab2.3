@@ -9,19 +9,16 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 GRU_CONFIG = (
-    PROJECT_ROOT
-    / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/"
+    PROJECT_ROOT / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/"
     "go2_loco_skill_walk_mid360_depth_10hz_gru_cfg.py"
 )
 DAGGER_CONFIG = (
-    PROJECT_ROOT
-    / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/"
+    PROJECT_ROOT / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/"
     "go2_loco_skill_walk_mid360_depth_10hz_gru_dagger_cfg.py"
 )
 UNITREE_CONFIG = PROJECT_ROOT / "source/isaaclab_assets/isaaclab_assets/robots/unitree.py"
 TASK_REGISTRY = (
-    PROJECT_ROOT
-    / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/__init__.py"
+    PROJECT_ROOT / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/__init__.py"
 )
 
 
@@ -42,8 +39,7 @@ def test_dagger_uses_stage3_and_requires_stage2_teacher_metadata():
     dagger_source = DAGGER_CONFIG.read_text(encoding="utf-8")
     train_source = (PROJECT_ROOT / "scripts/reinforcement_learning/rsl_rl/train.py").read_text(encoding="utf-8")
     dagger_agent = (
-        PROJECT_ROOT
-        / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/"
+        PROJECT_ROOT / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/"
         "rsl_rl_distillation_dagger_cfg_walk_mid360_depth_10hz_gru.py"
     ).read_text(encoding="utf-8")
 
@@ -61,3 +57,15 @@ def test_new_mid360_asset_and_student_task_are_registered():
     assert "UNITREE_GO2_MID360_CFG = UNITREE_GO2_SELF_COLIISIONS_CFG.replace" in unitree_source
     assert "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Student" in registry_source
     assert "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Stage2Teacher" in registry_source
+
+
+def test_stage2_teacher_has_forward_facing_heading_majority():
+    """Stage2 mixes velocity-facing headings with auxiliary sampled headings."""
+    source = GRU_CONFIG.read_text(encoding="utf-8")
+    command_block = source.split("def _apply_omnidirectional_commands", 1)[1].split("def _apply_stage2_config", 1)[0]
+
+    assert "class Go2LocomotionSkillEnvCfg_Stage2Teacher" in source
+    assert "self.commands.base_velocity.rel_vel_world_envs = 0.75" in command_block
+    assert "lin_vel_x=(-1.0, 1.0)" in command_block
+    assert "lin_vel_y=(-1.0, 1.0)" in command_block
+    assert "heading=(-math.pi, math.pi)" in command_block
