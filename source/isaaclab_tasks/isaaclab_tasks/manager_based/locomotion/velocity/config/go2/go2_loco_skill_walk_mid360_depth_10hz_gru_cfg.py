@@ -1067,3 +1067,41 @@ class Go2LocomotionSkillEnvCfg_Play(Go2LocomotionSkillEnvCfg):
 
         # 事件设定调整
         self.events.push_robot = None
+
+
+# ============================================================================================================
+# 临时配置 - Stage2 教师回放（禁用随机推力）
+# ============================================================================================================
+
+
+class Go2LocomotionSkillEnvCfg_Stage2TeacherPlay(Go2LocomotionSkillEnvCfg):
+    """Stage2 teacher play configuration without stochastic push events."""
+
+    def __post_init__(self) -> None:
+        self.stage = "stage2"
+        super().__post_init__()
+
+        # Keep the play scene small while retaining level-based terrain rows.
+        self.scene.num_envs = 32
+        self.scene.env_spacing = 2.5
+        self.episode_length_s = 30.0
+        self.scene.terrain.max_init_terrain_level = 5
+        if self.scene.terrain.terrain_generator is not None:
+            self.scene.terrain.terrain_generator.curriculum = False
+
+        # Stage2 normally enables both stuck-assistance and random pushes.
+        # Disable both for stable teacher-policy playback.
+        self.events.push_jump = None
+        self.events.push_robot = None
+
+        # Match Stage4 Play's forward-dominant command distribution.
+        self.commands.base_velocity.rel_vel_world_envs = 0.75
+        self.commands.base_velocity.ranges.lin_vel_x = (0.8, 1.2)
+        self.commands.base_velocity.ranges.lin_vel_y = (-0.5, 0.5)
+        self.commands.base_velocity.ranges.heading = (0.0, 0.0)
+
+        self.scene.base_height_scanner.debug_vis = False
+        self.scene.FL_foot_height_scanner.debug_vis = False
+        self.scene.FR_foot_height_scanner.debug_vis = False
+        self.scene.RL_foot_height_scanner.debug_vis = False
+        self.scene.RR_foot_height_scanner.debug_vis = False
