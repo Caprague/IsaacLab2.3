@@ -3,13 +3,25 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""
-./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
-    --task Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU \
-    --agent rsl_rl_distillation_cfg_entry_point \
-    --load_run ".*" \
-    --checkpoint "model_6000" \
-    --headless --num_envs 4096
+"""Three-stage Go2 GRU training pipeline.
+
+Stage1 teacher::
+
+    ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
+        --task Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU
+
+Stage2 teacher (resume the Stage1 checkpoint)::
+
+    ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
+        --task Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Stage2Teacher \
+        --resume --load_run <stage1_run> --checkpoint <stage1_model>
+
+Stage3 student distillation (load the Stage2 teacher checkpoint)::
+
+    ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
+        --task Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Student \
+        --agent rsl_rl_distillation_cfg_entry_point \
+        --load_run <stage2_run> --checkpoint <stage2_model>
 """
 
 # ============================================================================================================
@@ -44,7 +56,7 @@ from isaaclab.terrains.config.rough import SKILL_WALK_PLUS_TERRAINS_HARD_CFG  # 
 # Pre-defined configs - Unitree Go2
 ##
 from isaaclab_assets.paths import MID360_CSV_PATH  # isort: skip
-from isaaclab_assets.robots.unitree import UNITREE_GO2_MID360_NX_CFG, UNITREE_GO2_SELF_COLIISIONS_CFG  # isort: skip
+from isaaclab_assets.robots.unitree import UNITREE_GO2_MID360_CFG, UNITREE_GO2_SELF_COLIISIONS_CFG  # isort: skip
 
 
 # ============================================================================================================
@@ -77,7 +89,7 @@ class MySceneCfg(InteractiveSceneCfg):
     )
 
     # 机器人
-    robot: ArticulationCfg = UNITREE_GO2_MID360_NX_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    robot: ArticulationCfg = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
 
     # 传感器
     # 接触力传感器
@@ -429,8 +441,6 @@ class EventCfg:
         },
     )
 
-    # 模型差异化项，由 _apply_stageX_config 设定
-    add_nx_loader_mass = None
     add_base_mass = EventTerm(
         func=mdp.randomize_rigid_body_mass,
         mode="startup",
@@ -440,9 +450,7 @@ class EventCfg:
             "operation": "add",
         },
     )
-    # 模型差异化项，由 _apply_stageX_config 设定
     add_mid360_loader_mass = None
-    # 模型差异化项，由 _apply_stageX_config 设定
     add_mid360_mass = None
     random_base_com = EventTerm(
         func=mdp.randomize_rigid_body_com,
@@ -456,8 +464,6 @@ class EventCfg:
             },
         },
     )
-    # 模型差异化项，由 _apply_stageX_config 设定
-    random_loader_com = None
     mul_hip_mass = EventTerm(
         func=mdp.randomize_rigid_body_mass,
         mode="startup",
@@ -716,10 +722,6 @@ class TerminationsCfg:
         func=mdp.illegal_contact,
         params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names="base"), "threshold": 1.0},
     )
-    # 模型差异化项，由 _apply_stageX_config 设定
-    orin_nx_loader_contact = None
-
-
 # ============================================================================================================
 # 定义课程 CFG
 
@@ -740,7 +742,7 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
     """Configuration for the locomotion velocity-tracking environment."""
 
     stage: str = "stage1"
-    """训练阶段: stage1(低速向前)/stage2(全向移动，基础模型)/stage3(全向移动，mid360模型)/stage4(student训练，启用mid360深度图)"""
+    """训练阶段: stage1(教师低速向前)/stage2(教师全向移动)/stage3(学生蒸馏，启用mid360深度图)"""
 
     use_simple_lidar: bool = True
     """是否使用简化LiDAR模式: True(规则网格模式，训练用)/False(真实CSV模式，测试用)"""
@@ -787,10 +789,8 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
             self._apply_stage2_config()
         elif self.stage == "stage3":
             self._apply_stage3_config()
-        elif self.stage == "stage4":
-            self._apply_stage4_config()
         else:
-            raise ValueError(f"Unknown stage: {self.stage}, choose from: stage1, stage2, stage3, stage4")
+            raise ValueError(f"Unknown stage: {self.stage}, choose from: stage1, stage2, stage3")
 
         # 修改传感器更新频率
         if self.scene.contact_forces is not None:                   # 接触力传感器
@@ -853,7 +853,7 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
         )
 
     def _apply_omnidirectional_commands(self):
-        """应用全向移动命令配置（Stage2/3/4 共用）"""
+        """应用全向移动命令配置（Stage2 教师和 Stage3 学生共用）"""
         self.commands.base_velocity.rel_vel_world_envs = 0.75
         self.commands.base_velocity.ranges = mdp.UniformVelocityCommandCfgUser.Ranges(
             lin_vel_x=(-1.0, 1.0), lin_vel_y=(-1.0, 1.0),
@@ -865,7 +865,7 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
         # === 模型切换：Stage2 继续使用基础 Go2 模型（与 Stage1 一致）===
         self.scene.robot = UNITREE_GO2_SELF_COLIISIONS_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
 
-        # === 命令：全向移动（与 Stage3/4 一致）===
+        # === 命令：全向移动（与 Stage3 学生一致）===
         self._apply_omnidirectional_commands()
 
         # === push_jump: 推动帮助机器人脱离卡住状态（与 Stage1 一致）===
@@ -889,8 +889,8 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
             },
         )
 
-    def _restore_mid360_config(self):
-        """恢复 mid360 特有配置（Stage3/4 共用）：奖励、终止条件、事件、命令、地形。"""
+    def _apply_simplified_mid360_config(self):
+        """应用无 Orin NX 的 Mid360 模型配置（Stage3 学生使用）。"""
         # === 奖励函数：恢复 mid360 特有值（当前版本设定） ===
         self.rewards.feet_slide = RewTerm(
             func=mdp.feet_slide, weight=-0.075,
@@ -912,18 +912,7 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
             params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names="head_mid360_loader"), "threshold": 1.0},
         )
 
-        # === 终止条件：恢复 mid360 特有项 ===
-        self.terminations.orin_nx_loader_contact = DoneTerm(
-            func=mdp.illegal_contact,
-            params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names="orin_nx_loader"), "threshold": 1.0},
-        )
-
-        # === 事件：恢复 mid360 特有事件 ===
-        self.events.add_nx_loader_mass = EventTerm(
-            func=mdp.randomize_rigid_body_mass, mode="startup",
-            params={"asset_cfg": SceneEntityCfg("robot", body_names="orin_nx_loader"),
-                    "mass_distribution_params": (0.5, 2.0), "operation": "abs"},
-        )
+        # === 事件：Mid360 头部负载随机化 ===
         self.events.add_mid360_loader_mass = EventTerm(
             func=mdp.randomize_rigid_body_mass, mode="startup",
             params={"asset_cfg": SceneEntityCfg("robot", body_names="head_mid360_loader"),
@@ -934,11 +923,6 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
             params={"asset_cfg": SceneEntityCfg("robot", body_names="head_mid360"),
                     "mass_distribution_params": (0.27, 0.27), "operation": "abs"},
         )
-        self.events.random_loader_com = EventTerm(
-            func=mdp.randomize_rigid_body_com, mode="startup",
-            params={"asset_cfg": SceneEntityCfg("robot", body_names="orin_nx_loader"),
-                    "com_range": {"x": (-0.015, 0.015), "y": (-0.015, 0.015), "z": (0.00, 0.04)}},
-        )
         # COM 随机化：恢复为 mid360 特有 z 范围
         self.events.random_base_com.params["com_range"]["z"] = (0.00, 0.06)
         # base 质量随机化覆盖
@@ -948,12 +932,8 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
         self._apply_omnidirectional_commands()
 
     def _apply_stage3_config(self):
-        """Stage3: 进阶训练 - 全向移动，mid360模型，支持转向"""
-        self._restore_mid360_config()
-
-    def _apply_stage4_config(self):
-        """Stage4: Student训练 - 启用Mid360雷达和深度图观测"""
-        self._restore_mid360_config()
+        """Stage3: Student训练 - 简化Mid360模型和深度图观测。"""
+        self._apply_simplified_mid360_config()
 
         # 基础传感器配置（共享部分）
         base_cfg = {
@@ -1023,7 +1003,7 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
             # 使用原始深度图观测函数
             self.observations.mid360_depth = ObservationsCfg.Mid360Depth()
 
-        # proprioception_noised: stage4 only - Student训练使用带噪声的本体感知
+        # proprioception_noised: Stage3 student training uses noised proprioception.
         self.observations.proprioception_noised = ObservationsCfg.ProprioceptionNoised()
 
         # mid360传感器更新频率 - 10 Hz
@@ -1032,13 +1012,32 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
 
 
 # ============================================================================================================
+# 定义环境管理器 CFG - Stage3 学生蒸馏专用
+# ============================================================================================================
+
+
+@configclass
+class Go2LocomotionSkillEnvCfg_Stage3Student(Go2LocomotionSkillEnvCfg):
+    """Stage3 student distillation environment with the simplified Mid360 Go2."""
+
+    stage: str = "stage3"
+
+
+@configclass
+class Go2LocomotionSkillEnvCfg_Stage2Teacher(Go2LocomotionSkillEnvCfg):
+    """Deterministic Stage2 omnidirectional teacher training environment."""
+
+    stage: str = "stage2"
+
+
+# ============================================================================================================
 # 定义环境管理器 CFG - Play 播放专用
 
 
 class Go2LocomotionSkillEnvCfg_Play(Go2LocomotionSkillEnvCfg):
     def __post_init__(self) -> None:
-        # 部署播放策略，使用stage4，拟真模式转换Mid360深度图
-        self.stage = "stage4"
+        # 部署播放策略，使用Stage3学生模型和拟真Mid360深度图
+        self.stage = "stage3"
         self.use_simple_lidar = False
 
         # post init of parent
@@ -1074,20 +1073,16 @@ class Go2LocomotionSkillEnvCfg_Play(Go2LocomotionSkillEnvCfg):
 # ============================================================================================================
 
 
-class Go2LocomotionSkillEnvCfg_Stage2TeacherPlay(Go2LocomotionSkillEnvCfg):
+class Go2LocomotionSkillEnvCfg_Stage2TeacherPlay(Go2LocomotionSkillEnvCfg_Stage2Teacher):
     """Stage2 teacher play configuration without stochastic push events."""
 
     def __post_init__(self) -> None:
-        self.stage = "stage2"
         super().__post_init__()
 
         # Keep the play scene small while retaining level-based terrain rows.
         self.scene.num_envs = 32
         self.scene.env_spacing = 2.5
         self.episode_length_s = 30.0
-        self.scene.terrain.max_init_terrain_level = 5
-        if self.scene.terrain.terrain_generator is not None:
-            self.scene.terrain.terrain_generator.curriculum = False
 
         # Stage2 normally enables both stuck-assistance and random pushes.
         # Disable both for stable teacher-policy playback.

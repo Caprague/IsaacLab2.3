@@ -1,0 +1,63 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Static consistency checks for the v0.1.9 Go2 three-stage pipeline."""
+
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+GRU_CONFIG = (
+    PROJECT_ROOT
+    / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/"
+    "go2_loco_skill_walk_mid360_depth_10hz_gru_cfg.py"
+)
+DAGGER_CONFIG = (
+    PROJECT_ROOT
+    / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/"
+    "go2_loco_skill_walk_mid360_depth_10hz_gru_dagger_cfg.py"
+)
+UNITREE_CONFIG = PROJECT_ROOT / "source/isaaclab_assets/isaaclab_assets/robots/unitree.py"
+TASK_REGISTRY = (
+    PROJECT_ROOT
+    / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/__init__.py"
+)
+
+
+def test_gru_stage_mapping_uses_stage3_for_student_distillation():
+    """The GRU pipeline no longer has a Stage3 teacher or Stage4 student branch."""
+    source = GRU_CONFIG.read_text(encoding="utf-8")
+
+    assert "class Go2LocomotionSkillEnvCfg_Stage3Student" in source
+    assert 'stage: str = "stage3"' in source
+    assert "_apply_stage4_config" not in source
+    assert "orin_nx_loader" not in source
+    assert "add_nx_loader_mass" not in source
+    assert "random_loader_com" not in source
+
+
+def test_dagger_uses_stage3_and_requires_stage2_teacher_metadata():
+    """DAgger owns the Stage3 student config and validates a Stage2 teacher checkpoint."""
+    dagger_source = DAGGER_CONFIG.read_text(encoding="utf-8")
+    train_source = (PROJECT_ROOT / "scripts/reinforcement_learning/rsl_rl/train.py").read_text(encoding="utf-8")
+    dagger_agent = (
+        PROJECT_ROOT
+        / "source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/"
+        "rsl_rl_distillation_dagger_cfg_walk_mid360_depth_10hz_gru.py"
+    ).read_text(encoding="utf-8")
+
+    assert "Go2LocomotionSkillEnvCfg_Stage3Student" in dagger_source
+    assert 'stage: str = "stage4"' not in dagger_source
+    assert 'required_teacher_stage: str = "stage2"' in dagger_agent
+    assert "_validate_teacher_checkpoint_stage" in train_source
+
+
+def test_new_mid360_asset_and_student_task_are_registered():
+    """The simplified Mid360 robot and dedicated student task are available."""
+    unitree_source = UNITREE_CONFIG.read_text(encoding="utf-8")
+    registry_source = TASK_REGISTRY.read_text(encoding="utf-8")
+
+    assert "UNITREE_GO2_MID360_CFG = UNITREE_GO2_SELF_COLIISIONS_CFG.replace" in unitree_source
+    assert "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Student" in registry_source
+    assert "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Stage2Teacher" in registry_source

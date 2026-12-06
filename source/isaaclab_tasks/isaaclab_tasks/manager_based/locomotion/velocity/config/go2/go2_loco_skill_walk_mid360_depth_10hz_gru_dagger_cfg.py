@@ -3,30 +3,25 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Stage4 environment configuration for the Go2 GRU DAgger distillation pipeline."""
+"""Stage3 environment configuration for the Go2 GRU DAgger distillation pipeline."""
 
 from isaaclab.utils import configclass
 
 from .go2_loco_skill_walk_mid360_depth_10hz_gru_cfg import (
-    Go2LocomotionSkillEnvCfg as _Go2LocomotionSkillEnvCfg,
+    Go2LocomotionSkillEnvCfg_Play as _Go2LocomotionSkillEnvCfg_Play,
 )
 from .go2_loco_skill_walk_mid360_depth_10hz_gru_cfg import (
-    Go2LocomotionSkillEnvCfg_Play as _Go2LocomotionSkillEnvCfg_Play,
+    Go2LocomotionSkillEnvCfg_Stage3Student as _Go2LocomotionSkillEnvCfg_Stage3Student,
 )
 
 
 @configclass
-class Go2LocomotionSkillDaggerEnvCfg(_Go2LocomotionSkillEnvCfg):
-    """DAgger training environment with Stage4 initialized before Hydra overrides.
+class Go2LocomotionSkillDaggerEnvCfg(_Go2LocomotionSkillEnvCfg_Stage3Student):
+    """DAgger training environment initialized for the Stage3 student.
 
-    The generic GRU task defaults to Stage1 and expects ``env.stage=stage4`` to be
-    applied by Hydra. The current config pipeline applies that override after
-    construction without rerunning ``__post_init__()``, so the Stage4 observation
-    groups are never created. This task owns Stage4 as its default value and
-    therefore runs the Stage4 initialization deterministically.
+    The dedicated Stage3 config ensures the student observation groups and simplified Mid360 robot are initialized
+    before Hydra applies command-line overrides.
     """
-
-    stage: str = "stage4"
 
 
 @configclass

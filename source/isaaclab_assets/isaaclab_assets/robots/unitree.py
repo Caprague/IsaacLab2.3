@@ -11,6 +11,8 @@ The following configurations are available:
 * :obj:`UNITREE_GO1_CFG`: Unitree Go1 robot with actuator net model for the legs
 * :obj:`UNITREE_GO2_CFG`: Unitree Go2 robot with DC motor model for the legs
 * :obj:`UNITREE_GO2_SELF_COLIISIONS_CFG`: Unitree Go2 robot with DC motor model for the legs, enabled self collisions
+* :obj:`UNITREE_GO2_MID360_CFG`: Unitree Go2 with Mid-360 sensor and no Orin NX payload
+* :obj:`UNITREE_GO2_MID360_NX_CFG`: Unitree Go2 with Mid-360 sensor and Orin NX payload
 * :obj:`H1_CFG`: H1 humanoid robot
 * :obj:`H1_MINIMAL_CFG`: H1 humanoid robot with minimal collision bodies
 * :obj:`G1_CFG`: G1 humanoid robot
@@ -26,7 +28,7 @@ from isaaclab.actuators import ActuatorNetMLPCfg, DCMotorCfg, ImplicitActuatorCf
 from isaaclab.assets.articulation import ArticulationCfg
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
 
-from ..paths import GO2_D435X2_USD_PATH, GO2_MID360_USD_PATH
+from ..paths import GO2_D435X2_USD_PATH, GO2_MID360_NX_USD_PATH, GO2_MID360_USD_PATH
 
 ##
 # Configuration - Actuators.
@@ -228,9 +230,15 @@ UNITREE_GO2_SELF_COLIISIONS_CFG = ArticulationCfg(
 """Configuration of Unitree Go2 (enable self-collisions) using DC-Motor actuator model."""
 
 
+UNITREE_GO2_MID360_CFG = UNITREE_GO2_SELF_COLIISIONS_CFG.replace(
+    spawn=UNITREE_GO2_SELF_COLIISIONS_CFG.spawn.replace(usd_path=GO2_MID360_USD_PATH)
+)
+"""Configuration of Unitree Go2 with a Mid-360 sensor and no Orin NX payload."""
+
+
 UNITREE_GO2_MID360_NX_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
-        usd_path=GO2_MID360_USD_PATH,
+        usd_path=GO2_MID360_NX_USD_PATH,
         activate_contact_sensors=True,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=False,

@@ -147,7 +147,35 @@ gym.register(
         "rsl_rl_cfg_entry_point": (
             f"{agents.__name__}.rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillPPORunnerCfg"
         ),
-        "rsl_rl_distillation_cfg_entry_point": f"{agents.__name__}.rsl_rl_distillation_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillDistillationRunnerCfg",
+    },
+)
+
+gym.register(
+    id="Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Student",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_skill_walk_mid360_depth_10hz_gru_cfg:Go2LocomotionSkillEnvCfg_Stage3Student"
+        ),
+        "rsl_rl_distillation_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_distillation_cfg_walk_mid360_depth_10hz_gru:"
+            "UnitreeGo2LocoSkillDistillationRunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Stage2Teacher",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_skill_walk_mid360_depth_10hz_gru_cfg:Go2LocomotionSkillEnvCfg_Stage2Teacher"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru:UnitreeGo2LocoSkillPPOStage2RunnerCfg"
+        ),
     },
 )
 

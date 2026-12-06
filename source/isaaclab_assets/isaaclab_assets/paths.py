@@ -36,8 +36,11 @@ USER_ROOT = PROJECT_ROOT / "User"
 GO2_ROOT = USER_ROOT / "Go2"
 """Root directory for project-maintained Go2 assets."""
 
-GO2_MID360_USD_PATH = str(GO2_ROOT / "Go2HeadMid360" / "go2_orin_nx_mid360.usd")
-"""Path to the custom Go2 robot USD with a Mid-360 sensor."""
+GO2_MID360_USD_PATH = str(GO2_ROOT / "Go2HeadMid360" / "go2_mid360.usd")
+"""Path to the simplified Go2 USD with a Mid-360 sensor and no Orin NX payload."""
+
+GO2_MID360_NX_USD_PATH = str(GO2_ROOT / "Go2HeadMid360" / "go2_orin_nx_mid360.usd")
+"""Path to the legacy Go2 USD with Mid-360 and Orin NX payloads."""
 
 GO2_D435X2_USD_PATH = str(GO2_ROOT / "Go2HeadD435X2" / "go2_orin_nx_d435x2.usd")
 """Path to the custom Go2 robot USD with two D435 sensors."""

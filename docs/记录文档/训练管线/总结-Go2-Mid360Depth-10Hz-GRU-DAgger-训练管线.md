@@ -1,8 +1,8 @@
 # 总结：Go2-Mid360Depth-10Hz-GRU-DAgger 训练管线
 
-> **日期**: 2026-12-04
-> **范围**: `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger` 的独立 Stage4 DAgger 蒸馏配置、数据流、网络结构与训练流程
-> **状态**: P0 标准 DAgger 已实现并通过 Stage4 smoke test；尚未进行长时训练效果对比
+> **日期**: 2026-12-06
+> **范围**: `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger` 的 Stage3 DAgger 蒸馏配置、数据流、网络结构与训练流程
+> **状态**: v0.1.9 已将 DAgger 衔接点调整为 Stage2 教师 checkpoint
 
 ---
 
@@ -16,8 +16,9 @@ source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go
 
 | 任务 ID | 环境入口 | RL 入口 |
 |---------|----------|---------|
-| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU` | `go2_loco_skill_walk_mid360_depth_10hz_gru_cfg.py:Go2LocomotionSkillEnvCfg` | 原 `DistillationAlign` 管线，保持不变 |
-| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Play` | `Go2LocomotionSkillEnvCfg_Play` | 原 GRU 学生回放 |
+| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Stage2Teacher` | `Go2LocomotionSkillEnvCfg_Stage2Teacher` | Stage2 教师 PPO |
+| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Student` | `Go2LocomotionSkillEnvCfg_Stage3Student` | Stage3 学生蒸馏 |
+| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Play` | `Go2LocomotionSkillEnvCfg_Play` | 学生回放 |
 | `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger` | `go2_loco_skill_walk_mid360_depth_10hz_gru_dagger_cfg.py:Go2LocomotionSkillDaggerEnvCfg` | `rsl_rl_distillation_dagger_cfg_walk_mid360_depth_10hz_gru.py` |
 | `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger-Play` | `Go2LocomotionSkillDaggerEnvCfg_Play` | 同一 DAgger agent 配置 |
 
@@ -27,7 +28,15 @@ source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go
 - DAgger 学生：`scripts/reinforcement_learning/rsl_rl/train.py + rsl_rl_distillation_cfg_entry_point`
 - 回放：`scripts/reinforcement_learning/rsl_rl/play.py`
 
-### 1.1 Stage4 边界修复
+### 1.1 Stage2 教师衔接
+
+DAgger 学生固定使用简化 Mid360 Go2（无 Orin NX）。教师 checkpoint 必须来自
+`Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Stage2Teacher`，训练入口会读取教师
+run 的 `params/agent.yaml` 并拒绝 `env_stage` 不是 `stage2` 的 checkpoint。
+
+旧 Stage4 编号已移除；原 Stage4 学生阶段现为 Stage3。
+
+### 1.2 历史 Stage4 边界说明
 
 原通用 GRU 环境默认 `stage="stage1"`。通过 Hydra 在运行期传入 `env.stage=stage4` 时，配置 `from_dict()` 不会重新执行 `__post_init__()`，因此 Stage4 的学生观测组不会建立。
 
@@ -315,12 +324,12 @@ replay_loss_weight
 ## 八、训练流程
 
 ```text
-原 GRU Stage1–3（PPO）
+GRU Stage1–2（教师 PPO）
     │
-    └─ Teacher checkpoint
+    └─ Stage2 Teacher checkpoint
            │
            ▼
-Go2-...-GRU-DAgger（Stage4）
+Go2-...-GRU-DAgger（Stage3）
     ├─ 加载并冻结教师 MLP + 双编码器
     ├─ 学生驱动全部环境
     ├─ 教师对全部学生访问状态打标签
@@ -338,20 +347,23 @@ cd /home/robot/Isaac/IsaacLab2.3
 ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
     --task Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger \
     --agent rsl_rl_distillation_cfg_entry_point \
-    --load_run 2026-08-11_10-53-35 \
-    --checkpoint model_16000.pt \
+    --load_run "<stage2_teacher_run>" \
+    --checkpoint "<stage2_teacher_model>" \
     --headless \
-    --num_envs 4096 \
+    --num_envs 1024 \
     --device cuda:0 \
     --max_iterations 8001
 ```
 
-其中 `2026-08-11_10-53-35/model_16000.pt` 是原 GRU 管线 Stage3 训练保存的教师 checkpoint：
+教师 checkpoint 必须来自 v0.1.9 的 Stage2 教师任务，其
+`params/agent.yaml` 中应记录 `env_stage: stage2`：
 
 ```text
 logs/rsl_rl/Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU/
-  2026-08-11_10-53-35/model_16000.pt
+  <stage2_teacher_run>/<stage2_teacher_model>
 ```
+
+训练入口会自动校验该元数据；Stage3 教师或旧 stage4 checkpoint 会被拒绝。
 
 `--load_run` 和 `--checkpoint` 默认从：
 
@@ -374,7 +386,7 @@ Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger
     --resume \
     --load_run "<DAgger_run>" \
     --checkpoint "model_<iter>.pt" \
-    --headless --num_envs 4096
+    --headless --num_envs 1024
 ```
 
 Resume 会同时恢复：

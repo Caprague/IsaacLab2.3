@@ -31,7 +31,13 @@ def test_project_root_falls_back_to_package_location(monkeypatch):
 
 def test_custom_asset_paths_are_project_local():
     """Custom Go2 assets and scan data resolve below the project User directory."""
-    assert Path(paths.GO2_MID360_USD_PATH).parts[-4:] == ("User", "Go2", "Go2HeadMid360", "go2_orin_nx_mid360.usd")
+    assert Path(paths.GO2_MID360_USD_PATH).parts[-4:] == ("User", "Go2", "Go2HeadMid360", "go2_mid360.usd")
+    assert Path(paths.GO2_MID360_NX_USD_PATH).parts[-4:] == (
+        "User",
+        "Go2",
+        "Go2HeadMid360",
+        "go2_orin_nx_mid360.usd",
+    )
     assert Path(paths.GO2_D435X2_USD_PATH).parts[-4:] == (
         "User",
         "Go2",

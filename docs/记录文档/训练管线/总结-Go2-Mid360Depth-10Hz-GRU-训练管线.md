@@ -1,8 +1,8 @@
 # 总结：Go2-Mid360Depth-10Hz-GRU 训练管线现状
 
-> **日期**: 2026-08-10
+> **日期**: 2026-12-06
 > **范围**: Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU 环境当前的配置、底层架构与训练流程
-> **状态**: 已完成 Parkour 对齐改造（教师双编码器 + 学生双嵌入 + 显式特征对齐蒸馏），待训练主机验证
+> **状态**: v0.1.9 三阶段管线；Stage1/2 为教师 PPO，Stage3 为学生蒸馏
 
 ---
 
@@ -12,8 +12,10 @@
 
 | 任务 ID | 环境入口 | RL 入口 |
 |---------|----------|---------|
-| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU` | `go2_loco_skill_walk_mid360_depth_10hz_gru_cfg.py:Go2LocomotionSkillEnvCfg` | PPO：`rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru`；蒸馏：`rsl_rl_distillation_cfg_walk_mid360_depth_10hz_gru` |
-| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Play` | `Go2LocomotionSkillEnvCfg_Play` | 同上 |
+| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU` | `Go2LocomotionSkillEnvCfg` | Stage1 教师 PPO |
+| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Stage2Teacher` | `Go2LocomotionSkillEnvCfg_Stage2Teacher` | Stage2 教师 PPO |
+| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Student` | `Go2LocomotionSkillEnvCfg_Stage3Student` | Stage3 学生蒸馏 |
+| `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Play` | `Go2LocomotionSkillEnvCfg_Play` | Stage3 学生回放 |
 
 脚本入口：`scripts/reinforcement_learning/rsl_rl/train.py`（教师用 `rsl_rl_cfg_entry_point`，学生用 `rsl_rl_distillation_cfg_entry_point`）、`play.py`（回放）。
 
@@ -21,14 +23,17 @@
 
 ## 二、环境配置
 
-### 2.1 阶段划分（`stage` 参数，默认 `stage4`）
+### 2.1 阶段划分（`stage` 参数，默认 `stage1`）
 
 | 阶段 | 内容 | 备注 |
 |------|------|------|
 | Stage1 | 低速向前，基础 Go2 模型，严格奖励 | 教师 PPO |
 | Stage2 | 全向移动，基础模型 | 教师 PPO |
-| Stage3 | 全向移动，mid360 模型 | 教师 PPO（新架构收敛） |
-| Stage4 | 学生蒸馏，启用 Mid360 深度图 | 学生训练 |
+| Stage3 | 简化 Mid360 Go2（无 Orin NX），深度图学生蒸馏 | 学生训练 |
+
+Stage3 使用 `UNITREE_GO2_MID360_CFG`，其 USD 参数完整继承
+`UNITREE_GO2_SELF_COLIISIONS_CFG`。蒸馏和 DAgger 训练会校验教师 checkpoint
+元数据中的 `env_stage == "stage2"`。
 
 ### 2.2 观测组与维度
 
@@ -136,12 +141,12 @@ total_loss = behavior_loss
 ## 五、训练流程（端到端）
 
 ```
-Stage1–2（基础模型 PPO，ActorCriticScan）
+Stage1（基础 Go2，低速前进 PPO）
    │
-Stage3（mid360 模型 PPO，scan/privilege 编码器随训练收敛）
-   │ checkpoint（actor.* + scan_encoder.* + privilege_encoder.*）
+Stage2（基础 Go2，全向移动 PPO，ActorCriticScan）
+   │ Stage2 teacher checkpoint
    ▼
-Stage4（DistillationAlign 学生蒸馏）
+Stage3（简化 Mid360 Go2，DistillationAlign 学生蒸馏）
    ├─ 加载教师 checkpoint（冻结 MLP + 双编码器）
    ├─ 每轮：学生 GRU 前向 → BC + 双 latent 对齐损失 → BPTT（gradient_length=10）
    └─ 产出学生策略（深度 CNN + GRU + 双嵌入 + 学生 MLP）
@@ -150,16 +155,23 @@ Stage4（DistillationAlign 学生蒸馏）
 启动命令：
 
 ```bash
-# 教师
+# Stage1 教师
 ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
     --task Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU \
     --agent rsl_rl_cfg_entry_point --headless --num_envs 4096
 
-# 学生（--load_run 指向新教师 run）
+# Stage2 教师（从 Stage1 checkpoint resume）
 ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
-    --task Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU \
+    --task Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Stage2Teacher \
+    --resume --load_run "<stage1_run>" --checkpoint "<stage1_model>" \
+    --headless --num_envs 1024
+
+# Stage3 学生（--load_run/--checkpoint 指向 Stage2 teacher）
+./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train.py \
+    --task Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Student \
     --agent rsl_rl_distillation_cfg_entry_point \
-    --load_run ".*" --checkpoint "model_6000" --headless --num_envs 4096
+    --load_run "<stage2_run>" --checkpoint "<stage2_model>" \
+    --headless --num_envs 1024
 ```
 
 ---

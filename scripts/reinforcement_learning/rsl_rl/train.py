@@ -99,7 +99,7 @@ from isaaclab.envs import (
     multi_agent_to_single_agent,
 )
 from isaaclab.utils.dict import print_dict
-from isaaclab.utils.io import dump_yaml
+from isaaclab.utils.io import dump_yaml, load_yaml
 
 from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper
 
@@ -116,6 +116,22 @@ torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.backends.cudnn.deterministic = False
 torch.backends.cudnn.benchmark = False
+
+
+def _validate_teacher_checkpoint_stage(checkpoint_path: str, required_stage: str) -> None:
+    """Validate the stage recorded beside a distillation teacher checkpoint."""
+    params_path = os.path.join(os.path.dirname(checkpoint_path), "params", "agent.yaml")
+    if not os.path.isfile(params_path):
+        raise FileNotFoundError(f"Teacher checkpoint metadata not found: {params_path}")
+
+    teacher_cfg = load_yaml(params_path)
+    actual_stage = teacher_cfg.get("env_stage")
+    if actual_stage != required_stage:
+        raise ValueError(
+            f"Teacher checkpoint stage mismatch: expected '{required_stage}', found '{actual_stage}'.\n"
+            f"Teacher metadata: {params_path}"
+        )
+    print(f"[INFO] Teacher checkpoint stage validated: {required_stage}")
 
 
 class _StartupTee:
@@ -250,6 +266,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             agent_cfg.load_run,
             agent_cfg.load_checkpoint,
         )
+
+    required_teacher_stage = getattr(agent_cfg, "required_teacher_stage", None)
+    if is_distillation and not agent_cfg.resume and required_teacher_stage:
+        _validate_teacher_checkpoint_stage(resume_path, required_teacher_stage)
 
     # capture startup stdout/stderr into <log_dir>/train_startup.log for a short window
     startup_tees, startup_log_file = [], None

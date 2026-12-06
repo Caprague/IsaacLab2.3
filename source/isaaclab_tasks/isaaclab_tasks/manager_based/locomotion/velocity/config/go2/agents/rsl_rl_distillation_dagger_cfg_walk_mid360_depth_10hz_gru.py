@@ -17,6 +17,8 @@ from isaaclab_rl.rsl_rl import (
 class UnitreeGo2LocoSkillDaggerDistillationRunnerCfg(RslRlDistillationRunnerCfg):
     """DAgger student distillation for the Go2 Mid360 depth GRU task."""
 
+    required_teacher_stage: str = "stage2"
+
     experiment_name = "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-DAgger"
     teacher_experiment_name = "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU"
 

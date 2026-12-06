@@ -14,6 +14,8 @@ from isaaclab_rl.rsl_rl import (
 
 @configclass
 class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlDistillationRunnerCfg):
+    required_teacher_stage: str = "stage2"
+
     num_steps_per_env = 120
     max_iterations = 8001
     teacher_driving = True

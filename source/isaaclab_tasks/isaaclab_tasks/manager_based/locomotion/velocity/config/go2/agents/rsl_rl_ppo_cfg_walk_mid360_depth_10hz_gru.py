@@ -22,7 +22,7 @@ class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     save_interval = 250
     experiment_name = "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU"
 
-    env_stage = "stage1"        # stage1 or stage2 or stage3
+    env_stage = "stage1"        # stage1 or stage2
 
     def __post_init__(self):
         if self.env_stage == "stage1":
@@ -30,12 +30,12 @@ class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         elif self.env_stage == "stage2":
             self.max_iterations = 4001
         elif self.env_stage == "stage3":
-            self.max_iterations = 6001
-        elif self.env_stage == "stage4":
-            raise ValueError("stage4 requires distillation training, use <--agent rsl_rl_distillation_cfg_entry_point> !")
+            raise ValueError(
+                "stage3 is the student distillation phase. Use <--agent rsl_rl_distillation_cfg_entry_point>."
+            )
         else:
-            raise ValueError(f"Unknown stage: {self.env_stage}, choose from: stage1, stage2, stage3")
-   
+            raise ValueError(f"Unknown stage: {self.env_stage}, choose from: stage1, stage2")
+
     obs_groups = {
         "policy": ["proprioception", "mapScans", "privileged"],
         "critic": ["proprioception", "mapScans", "privileged"],
@@ -68,9 +68,16 @@ class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         max_grad_norm=1.0,
         rnd_cfg=None,
         symmetry_cfg=RslRlSymmetryCfg(
-            use_data_augmentation=True, 
+            use_data_augmentation=True,
             data_augmentation_func=go2_mid360_teacher_walk.compute_symmetric_states,
             use_mirror_loss=True,
             mirror_loss_coeff=0.1,
         ),
     )
+
+
+@configclass
+class UnitreeGo2LocoSkillPPOStage2RunnerCfg(UnitreeGo2LocoSkillPPORunnerCfg):
+    """Stage2 omnidirectional teacher PPO configuration."""
+
+    env_stage: str = "stage2"
