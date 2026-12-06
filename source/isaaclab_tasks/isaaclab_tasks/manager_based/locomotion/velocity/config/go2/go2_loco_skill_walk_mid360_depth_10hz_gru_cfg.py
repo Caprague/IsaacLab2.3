@@ -450,8 +450,6 @@ class EventCfg:
             "operation": "add",
         },
     )
-    add_mid360_loader_mass = None
-    add_mid360_mass = None
     random_base_com = EventTerm(
         func=mdp.randomize_rigid_body_com,
         mode="startup",
@@ -689,12 +687,6 @@ class RewardsCfg:
         weight=-0.08,
         params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"), "threshold": 100.0},
     )
-    # 接触惩罚 [姿态] — 模型差异化项，由 _apply_stageX_config 设定
-    undesired_contacts_head = RewTerm(
-        func=mdp.undesired_contacts,
-        weight=-5.0,
-        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names="Head.*"), "threshold": 1.0},
-    )
     # 接触惩罚 [姿态]
     undesired_contacts_thigh = RewTerm(
         func=mdp.undesired_contacts,
@@ -742,7 +734,7 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
     """Configuration for the locomotion velocity-tracking environment."""
 
     stage: str = "stage1"
-    """训练阶段: stage1(教师低速向前)/stage2(教师全向移动)/stage3(学生蒸馏，启用mid360深度图)"""
+    """训练阶段: stage1(修复版Mid360教师低速向前)/stage2(教师全向移动)/stage3(学生蒸馏)"""
 
     use_simple_lidar: bool = True
     """是否使用简化LiDAR模式: True(规则网格模式，训练用)/False(真实CSV模式，测试用)"""
@@ -820,8 +812,7 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
                 self.scene.terrain.terrain_generator.curriculum = False
 
     def _apply_stage1_config(self):
-        """Stage1: deployment-morphology teacher for low-speed forward locomotion."""
-        # Use the deployment morphology from the beginning of the teacher pipeline.
+        """Stage1: repaired Mid360 Go2 teacher for low-speed forward locomotion."""
         self.scene.robot = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
 
         # === 命令：低速向前（与 go2_loco_skill_walk_cfg.py 一致）===
@@ -892,7 +883,9 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
         )
 
     def _apply_simplified_mid360_config(self):
-        """应用无 Orin NX 的 Mid360 模型配置（Stage3 学生使用）。"""
+        """Apply the repaired Mid360 morphology and Stage3 rewards."""
+        self.scene.robot = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+
         # === 奖励函数：恢复 mid360 特有值（当前版本设定） ===
         self.rewards.feet_slide = RewTerm(
             func=mdp.feet_slide, weight=-0.075,
@@ -909,25 +902,11 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
             weight=-0.16,
             params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"), "threshold": 120.0},
         )
-        self.rewards.undesired_contacts_head = RewTerm(
-            func=mdp.undesired_contacts, weight=-0.05,
-            params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names="head_mid360_loader"), "threshold": 1.0},
-        )
+        # The repaired model merges the head assembly into `base`.
+        self.rewards.undesired_contacts_head = None
 
-        # === 事件：Mid360 头部负载随机化 ===
-        self.events.add_mid360_loader_mass = EventTerm(
-            func=mdp.randomize_rigid_body_mass, mode="startup",
-            params={"asset_cfg": SceneEntityCfg("robot", body_names="head_mid360_loader"),
-                    "mass_distribution_params": (0.15, 0.35), "operation": "abs"},
-        )
-        self.events.add_mid360_mass = EventTerm(
-            func=mdp.randomize_rigid_body_mass, mode="startup",
-            params={"asset_cfg": SceneEntityCfg("robot", body_names="head_mid360"),
-                    "mass_distribution_params": (0.27, 0.27), "operation": "abs"},
-        )
-        # COM 随机化：恢复为 mid360 特有 z 范围
+        # Stage3 base load randomization.
         self.events.random_base_com.params["com_range"]["z"] = (0.00, 0.06)
-        # base 质量随机化覆盖
         self.events.add_base_mass.params["mass_distribution_params"] = (-1.0, 1.0)
 
         # 命令配置 - 全向移动
@@ -971,7 +950,12 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
                     merge_prim_meshes=True,
                 ),
                 RayCasterLidarCfg.RaycastTargetCfg(
-                    prim_expr="{ENV_REGEX_NS}/Robot/head_mid360_loader",
+                    prim_expr="{ENV_REGEX_NS}/Robot/base/HeadMid360Loader",
+                    track_mesh_transforms=True,
+                    merge_prim_meshes=True,
+                ),
+                RayCasterLidarCfg.RaycastTargetCfg(
+                    prim_expr="{ENV_REGEX_NS}/Robot/base/HeadMid360",
                     track_mesh_transforms=True,
                     merge_prim_meshes=True,
                 ),

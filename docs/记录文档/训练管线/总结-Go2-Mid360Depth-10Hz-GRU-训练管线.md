@@ -27,13 +27,14 @@
 
 | 阶段 | 内容 | 备注 |
 |------|------|------|
-| Stage1 | 低速向前，简化 Mid360 Go2（无 Orin NX） | 教师 PPO，与部署形态一致 |
-| Stage2 | 全向移动，简化 Mid360 Go2（无 Orin NX） | 教师 PPO，与 Stage3 学生形态一致 |
-| Stage3 | 简化 Mid360 Go2（无 Orin NX），深度图学生蒸馏 | 学生训练 |
+| Stage1 | 低速向前，修复版 Mid360 Go2 | 教师 PPO，与部署形态一致 |
+| Stage2 | 全向移动，修复版 Mid360 Go2 | 教师 PPO，与 Stage3 学生形态一致 |
+| Stage3 | 修复版 Mid360 Go2，深度图学生蒸馏 | 学生训练 |
 
-Stage3 使用 `UNITREE_GO2_MID360_CFG`，其 USD 参数完整继承
-`UNITREE_GO2_SELF_COLIISIONS_CFG`。蒸馏和 DAgger 训练会校验教师 checkpoint
-元数据中的 `env_stage == "stage2"`。
+Stage1/Stage2/Stage3 均使用 `UNITREE_GO2_MID360_CFG`。该配置指向修复后的
+`User/Go2/Go2HeadMid360/go2_mid360.usd`：旧 L1 头部视觉与刚体已删除，
+Mid360 和支架合并进 `base`，并采用质量中性替换策略。蒸馏和 DAgger 训练会
+校验教师 checkpoint 元数据中的 `env_stage == "stage2"`。
 
 ### 2.2 观测组与维度
 
@@ -141,12 +142,12 @@ total_loss = behavior_loss
 ## 五、训练流程（端到端）
 
 ```
-Stage1（简化 Mid360 Go2，低速前进 PPO）
+Stage1（修复版 Mid360 Go2，低速前进 PPO）
    │
-Stage2（简化 Mid360 Go2，全向移动 PPO，ActorCriticScan）
+Stage2（修复版 Mid360 Go2，全向移动 PPO，ActorCriticScan）
    │ Stage2 teacher checkpoint
    ▼
-Stage3（简化 Mid360 Go2，DistillationAlign 学生蒸馏）
+Stage3（修复版 Mid360 Go2，DistillationAlign 学生蒸馏）
    ├─ 加载教师 checkpoint（冻结 MLP + 双编码器）
    ├─ 每轮：学生 GRU 前向 → BC + 双 latent 对齐损失 → BPTT（gradient_length=10）
    └─ 产出学生策略（深度 CNN + GRU + 双嵌入 + 学生 MLP）

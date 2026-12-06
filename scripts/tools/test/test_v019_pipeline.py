@@ -71,11 +71,17 @@ def test_stage2_teacher_has_forward_facing_heading_majority():
     assert "heading=(-math.pi, math.pi)" in command_block
 
 
-def test_stage2_teacher_uses_deployment_morphology():
-    """Both teacher stages match the simplified Mid360 body used by the Stage3 student."""
+def test_all_stages_use_repaired_mid360_morphology():
+    """All teacher and student stages use the repaired Mid360 asset without head-link dependencies."""
     source = GRU_CONFIG.read_text(encoding="utf-8")
     stage1_block = source.split("def _apply_stage1_config", 1)[1].split("def _apply_omnidirectional_commands", 1)[0]
     stage2_block = source.split("def _apply_stage2_config", 1)[1].split("def _apply_simplified_mid360_config", 1)[0]
+    stage3_block = source.split("def _apply_simplified_mid360_config", 1)[1].split("def _apply_stage3_config", 1)[0]
 
     assert "UNITREE_GO2_MID360_CFG.replace" in stage1_block
     assert "UNITREE_GO2_MID360_CFG.replace" in stage2_block
+    assert "UNITREE_GO2_MID360_CFG.replace" in stage3_block
+    assert 'body_names="head_mid360_loader"' not in source
+    assert 'body_names="head_mid360"' not in source
+    assert "{ENV_REGEX_NS}/Robot/base/HeadMid360Loader" in source
+    assert "{ENV_REGEX_NS}/Robot/base/HeadMid360" in source

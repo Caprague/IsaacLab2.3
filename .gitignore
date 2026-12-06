@@ -18,6 +18,12 @@
 !User/Go2/*.usd
 !User/Go2/*/*.usd
 !User/Go2/*/go2/configuration.usd
+!User/Go2/*/Props/*.usd
+
+# Local-only rebuild intermediates
+User/Go2/rebuild/go2_native.usd
+User/Go2/rebuild/go2/
+User/Go2/rebuild/probe_remove_api.usd
 
 # Python
 .DS_Store

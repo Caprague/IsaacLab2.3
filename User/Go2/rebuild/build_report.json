@@ -1,0 +1,56 @@
+{
+  "output_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/rebuild/rebuilt/go2_mid360_rebuilt.usd",
+  "source_old_placement_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/Go2HeadMid360/go2_mid360.usd",
+  "removed_paths": [
+    "/go2_description/Head_upper",
+    "/go2_description/Head_lower",
+    "/go2_description/base/radar",
+    "/go2_description/base/Head_upper_joint"
+  ],
+  "native_source_asset": "/home/robot/Isaac/Assets5.1/Assets/Isaac/5.1/Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd",
+  "mass_policy": "mass-neutral replacement for the original L1 radar assembly",
+  "base_mass_kg": 6.921000003814697,
+  "base_center_of_mass_m": [
+    0.021111996844410896,
+    0.0,
+    -0.005365999881178141
+  ],
+  "component_mass_kg": 0.5461600124835968,
+  "modeled_added_mass_kg": 0.0,
+  "component_com_estimate_m": [
+    0.29295889451175694,
+    5.607226209460543e-06,
+    -0.06330002153922461
+  ],
+  "visual_filter": {
+    "removed_components": 8,
+    "removed_faces": 21064,
+    "remaining_faces": 56864
+  },
+  "mount_collision_path": "/go2_description/base/HeadMid360Loader/Mid360MountCollision",
+  "sensor_collision_path": "/go2_description/base/HeadMid360/Mid360SensorCollision",
+  "components": [
+    {
+      "path": "/go2_description/base/HeadMid360Loader",
+      "reference": "../components/mid360_loader.usd",
+      "source_prim": "/mid360_loader/mid360_loader",
+      "mass_kg": 0.27616000175476074,
+      "world_com_estimate_m": [
+        0.28765494797351715,
+        1.3103485107211765e-06,
+        -0.06047726794702714
+      ]
+    },
+    {
+      "path": "/go2_description/base/HeadMid360",
+      "reference": "../components/mid360.usd",
+      "source_prim": "/mid360/mid360",
+      "mass_kg": 0.27000001072883606,
+      "world_com_estimate_m": [
+        0.29838384942695706,
+        1.0002136230466419e-05,
+        -0.06618717563551611
+      ]
+    }
+  ]
+}
