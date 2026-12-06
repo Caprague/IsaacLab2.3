@@ -72,10 +72,10 @@ def test_stage2_teacher_has_forward_facing_heading_majority():
 
 
 def test_stage2_teacher_uses_deployment_morphology():
-    """Stage2 teacher matches the simplified Mid360 body used by the Stage3 student."""
+    """Both teacher stages match the simplified Mid360 body used by the Stage3 student."""
     source = GRU_CONFIG.read_text(encoding="utf-8")
     stage1_block = source.split("def _apply_stage1_config", 1)[1].split("def _apply_omnidirectional_commands", 1)[0]
     stage2_block = source.split("def _apply_stage2_config", 1)[1].split("def _apply_simplified_mid360_config", 1)[0]
 
-    assert "UNITREE_GO2_SELF_COLIISIONS_CFG.replace" in stage1_block
+    assert "UNITREE_GO2_MID360_CFG.replace" in stage1_block
     assert "UNITREE_GO2_MID360_CFG.replace" in stage2_block

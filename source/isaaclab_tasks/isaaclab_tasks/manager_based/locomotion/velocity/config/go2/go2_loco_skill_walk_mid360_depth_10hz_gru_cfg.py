@@ -42,7 +42,7 @@ from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, ImuCfg, patterns, R
 from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
-from isaaclab.utils.noise import NoiseModelWithAdditiveBiasCfg, GaussianNoiseCfg
+from isaaclab.utils.noise import NoiseModelWithAdditiveBiasCfg
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
 
 import isaaclab_tasks.manager_based.locomotion.velocity.mdp as mdp
@@ -56,7 +56,7 @@ from isaaclab.terrains.config.rough import SKILL_WALK_PLUS_TERRAINS_HARD_CFG  # 
 # Pre-defined configs - Unitree Go2
 ##
 from isaaclab_assets.paths import MID360_CSV_PATH  # isort: skip
-from isaaclab_assets.robots.unitree import UNITREE_GO2_MID360_CFG, UNITREE_GO2_SELF_COLIISIONS_CFG  # isort: skip
+from isaaclab_assets.robots.unitree import UNITREE_GO2_MID360_CFG  # isort: skip
 
 
 # ============================================================================================================
@@ -820,9 +820,9 @@ class Go2LocomotionSkillEnvCfg(ManagerBasedRLEnvCfg):
                 self.scene.terrain.terrain_generator.curriculum = False
 
     def _apply_stage1_config(self):
-        """Stage1: 基础训练 - 低速向前，无转向（严格复刻 go2_loco_skill_walk_cfg.py 训练设定）"""
-        # === 模型切换：Stage1 使用基础 Go2 模型（与 go2_loco_skill_walk_cfg.py 一致）===
-        self.scene.robot = UNITREE_GO2_SELF_COLIISIONS_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+        """Stage1: deployment-morphology teacher for low-speed forward locomotion."""
+        # Use the deployment morphology from the beginning of the teacher pipeline.
+        self.scene.robot = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
 
         # === 命令：低速向前（与 go2_loco_skill_walk_cfg.py 一致）===
         self.commands.base_velocity.rel_vel_world_envs = 1.0

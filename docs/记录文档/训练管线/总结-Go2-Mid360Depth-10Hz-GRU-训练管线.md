@@ -27,7 +27,7 @@
 
 | 阶段 | 内容 | 备注 |
 |------|------|------|
-| Stage1 | 低速向前，基础 Go2 模型，严格奖励 | 教师 PPO |
+| Stage1 | 低速向前，简化 Mid360 Go2（无 Orin NX） | 教师 PPO，与部署形态一致 |
 | Stage2 | 全向移动，简化 Mid360 Go2（无 Orin NX） | 教师 PPO，与 Stage3 学生形态一致 |
 | Stage3 | 简化 Mid360 Go2（无 Orin NX），深度图学生蒸馏 | 学生训练 |
 
@@ -141,7 +141,7 @@ total_loss = behavior_loss
 ## 五、训练流程（端到端）
 
 ```
-Stage1（基础 Go2，低速前进 PPO）
+Stage1（简化 Mid360 Go2，低速前进 PPO）
    │
 Stage2（简化 Mid360 Go2，全向移动 PPO，ActorCriticScan）
    │ Stage2 teacher checkpoint
