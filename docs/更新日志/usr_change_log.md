@@ -1,6 +1,92 @@
 # 用户变更日志
 <!-- 按时间倒序排列，最新修改在最顶部 -->
 
+## v0.1.9 (2026-12-04 ~ 12-07)
+
+### 新增功能
+
+- **三阶段 Go2 GRU 训练管线**：将教师训练收敛为 Stage1/Stage2，Stage3 专门用于学生蒸馏；Stage1 为低速向前教师 PPO，Stage2 为全向移动教师 PPO，Stage3 加载 Stage2 教师 checkpoint 训练深度图学生
+- **Stage2 教师独立入口**：新增 `Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU-Stage2Teacher` 及无随机推力的教师回放任务，便于稳定比较教师上限
+- **GRU DAgger 蒸馏管线**：新增 `DistillationDaggerAlign`、sequence-level `DaggerReplayBuffer`、live/replay 联合更新、GRU hidden state 隔离、replay checkpoint/resume，并将 DAgger 拆分为独立任务和实验目录
+- **DAgger 困难轨迹复用**：每轮按动作误差和地形等级选择困难序列，同时保留随机序列采样；支持 replay 无梯度 burn-in 和有梯度 BPTT
+- **教师 checkpoint 阶段校验**：蒸馏和 DAgger 首次启动时读取教师 run 的 `params/agent.yaml`，要求 `env_stage=stage2`，避免错误加载旧的 Stage3 教师
+- **Go2 自定义资产重建工具**：新增 USD 构建、结构检查、PhysX 运行时检查、渲染预览和重复构建一致性验证工具
+- **Orin NX 组合资产**：新增修复版 `go2_orin_nx_mid360.usd` 和 `go2_orin_nx_d435x2.usd`，统一使用部署形态底盘、组件局部碰撞代理和合并后的 base 质量参数
+- **自定义 USD 标准文档**：新增问题由来、修复流程、未来人工安装位置调整、大模型结构解析审核和 Isaac/PhysX 验收规范
+
+### Bug修复
+
+- **Go2 Mid360 旧 L1 残留**：删除 `Head_upper`、`Head_lower`、`base/radar`、对应 fixed joint，以及 base 合并 Mesh 中残留的 8 个连通块和 21,064 个三角面
+- **articulation 异常扩展**：Mid360、支架、Orin NX 和 D435X2 不再作为独立 RigidBody；修复后三个正式模型均为 17 bodies、12 joints
+- **零质量与默认 1 kg 风险**：删除 IMU、radar、头部占位刚体和固定关节；组件根节点移除 `PhysicsRigidBodyAPI` 和 `PhysicsMassAPI`
+- **非单位刚体缩放**：所有 articulation body scale 统一为 1，CAD 的 `0.001` 缩放仅保留在非刚体组件节点
+- **新旧头部碰撞重叠**：关闭原始复杂 CAD Mesh 碰撞，改用组件局部坐标下的 Box/Cylinder 碰撞代理，并继承安装旋转
+- **负载质量和质心缺失**：将 Orin NX、D435X2 及替换件的质量和 COM 合并到 base，并用平行轴定理同步更新主惯量和主轴
+- **Hydra UV 缓冲区错误**：删除共享底盘 12 个无纹理 Mesh 的无效 `primvars:st`/`primvars:st_1`，消除 faceVarying UV 长度不匹配警告
+- **D435X2 缺失底盘视觉依赖**：为 `Go2HeadD435X2` 补齐过滤后的 `Props/instanceable_meshes.usd`
+- **Stage1/Stage2/Stage3 形态不一致**：三个阶段统一使用修复版无 Orin NX Mid360 形态，Stage3 奖励、终止和随机化直接沿用 Stage2
+- **Stage3 旧脱困推力和负载依赖**：仅 Stage1 保留 `push_jump`，删除 Stage3 对旧头部 body、质量和 COM 随机化的依赖
+- **DAgger 训练配置不对齐**：live rollout 与普通 Stage3 对齐为 120 步/轮、2 个 epoch、BPTT 长度 10；replay 使用容量 256、每轮保留/采样 32 条轨迹和 16 步 burn-in
+
+### USD资产修复
+
+- **`go2_mid360.usd`**：采用原 L1 与 Mid360 总成的质量中性替换，base 保持 `6.921000 kg`、COM 和惯量不变，整机为 `15.016998 kg`
+- **`go2_orin_nx_mid360.usd`**：Orin NX 质量 `1.194500 kg` 合并到 base；base 更新为 `8.115500 kg`，COM 相对原 base 偏移约 `(-7.213, -0.007, +16.916) mm`，整机为 `16.211498 kg`
+- **`go2_orin_nx_d435x2.usd`**：D435X2 总成替换 Mid360 总成后增加 `0.040786 kg`，叠加 Orin NX 后 base 更新为 `8.156286 kg`，COM 偏移约 `(-6.059, -0.362, +30.678) mm`，整机为 `16.252285 kg`
+- **资产可恢复性**：原始 NX+Mid360 和 NX+D435X2 资产备份到 `User/Go2/rebuild/originals/`，记录原 LFS SHA-256，并支持覆盖正式文件后的重复构建
+- **Git LFS 管理**：修复版根 USD、共享 Props 和组件 USD 继续通过 Git LFS 管理，构建报告记录资产路径、组件质量、COM、主惯量和碰撞代理
+
+### 修改文件
+
+- `source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/go2_loco_skill_walk_mid360_depth_10hz_gru_cfg.py` - 三阶段环境、修复版 Mid360 形态、Stage2/Stage3 对齐
+- `source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/__init__.py` - 注册 Stage2 教师、Stage3 学生、教师回放和 DAgger 任务
+- `source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/rsl_rl_ppo_cfg_walk_mid360_depth_10hz_gru.py` - 教师 PPO 仅保留 Stage1/Stage2，新增 Stage2 runner 配置
+- `source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/rsl_rl_distillation_cfg_walk_mid360_depth_10hz_gru.py` - Stage3 学生蒸馏配置与教师 checkpoint 门控
+- `source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/agents/rsl_rl_distillation_dagger_cfg_walk_mid360_depth_10hz_gru.py` - DAgger replay、采样、burn-in 和损失配置
+- `source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/go2_loco_skill_walk_mid360_depth_10hz_gru_dagger_cfg.py` - 独立 Stage3 DAgger 环境入口
+- `rsl_rl/algorithms/distillation.py`、`rsl_rl/algorithms/distillation_dagger.py` - 教师动作标签、live/replay 更新和 hidden state 隔离
+- `rsl_rl/runners/distillation_runner.py`、`rsl_rl/storage/rollout_storage.py` - DAgger rollout、sequence replay 选择和 checkpoint/resume
+- `scripts/reinforcement_learning/rsl_rl/train.py` - 教师实验目录解析、Stage2 checkpoint 校验和 DAgger 加载门控
+- `source/isaaclab_assets/isaaclab_assets/robots/unitree.py`、`source/isaaclab_assets/isaaclab_assets/paths.py` - 修复资产生成配置和项目内路径入口
+- `User/Go2/Go2HeadMid360/Props/instanceable_meshes.usd`、`User/Go2/Go2HeadMid360/go2_orin_nx_mid360.usd` - Mid360 共享视觉与 NX+Mid360 正式资产
+- `User/Go2/Go2HeadD435X2/Props/instanceable_meshes.usd`、`User/Go2/Go2HeadD435X2/go2_orin_nx_d435x2.usd` - D435X2 正式资产与视觉依赖
+- `User/Go2/rebuild/build_rebuilt_asset.py`、`User/Go2/rebuild/build_variant_assets.py` - 无负载和 NX 变体构建流程
+- `User/Go2/rebuild/inspect_rebuilt_asset.py`、`runtime_probe.py`、`render_probe.py` - 结构、PhysX 和渲染验收工具
+
+### 新增文件
+
+- `rsl_rl/algorithms/distillation_dagger.py` - DAgger 联合蒸馏算法
+- `rsl_rl/storage/dagger_replay_buffer.py` - 序列级 DAgger replay
+- `source/isaaclab_rl/test/test_dagger_replay_buffer.py` - replay 容量、精度和状态恢复测试
+- `source/isaaclab_rl/test/test_distillation_dagger.py` - live/replay 更新与 hidden state 测试
+- `scripts/tools/test/test_v019_pipeline.py` - v0.1.9 阶段映射、形态和 DAgger 配置静态检查
+- `User/Go2/rebuild/build_rebuilt_asset.py`、`build_report.json` - Mid360 无负载重建与报告
+- `User/Go2/rebuild/build_variant_assets.py`、`variant_build_report.json` - Orin NX 变体构建与质量/碰撞报告
+- `User/Go2/rebuild/rebuilt/go2_mid360_preview.png` - Mid360 修复预览
+- `User/Go2/rebuild/rebuilt/go2_orin_nx_mid360/go2_orin_nx_mid360_preview.png` - NX+Mid360 预览
+- `User/Go2/rebuild/rebuilt/go2_orin_nx_d435x2/go2_orin_nx_d435x2_preview.png` - NX+D435X2 预览
+- `docs/记录文档/训练管线/总结-Go2-Mid360Depth-10Hz-GRU-DAgger-训练管线.md` - DAgger 数据流、replay、损失和训练流程
+- `docs/记录文档/架构记录/Dagger/` - DAgger 参考方案、实现分析和改造日志
+- `docs/记录文档/训练总结/Go2自定义USD修复与负载模型校正.md` - 三模型差异、质量/COM 修正和未来 USD 审核流程
+
+### 文档整理
+
+- DAgger 改造日志从 `docs/更新日志/` 迁移到 `docs/记录文档/架构记录/Dagger/`
+- 训练、参考改进和管线总结统一迁移到 `docs/记录文档/`
+- `usr_trained_models.md` 标记早期 Mid360 CNN/GRU 模型基于缺陷 USD 训练，不能作为当前部署基线
+- `usr_todo_list.md` 补充 Go2 Mid360、Orin NX、D435X2 的重建步骤、质量策略、验收结果和实机待确认项
+
+### 配置优化
+
+- **教师 PPO**：Stage1 使用低速向前命令和脱困推力；Stage2 使用全向命令、75% 速度朝向环境和 25% 辅助朝向环境；Stage2/Stage3 禁用 `push_jump`
+- **Stage3 学生**：与 Stage2 共享奖励、终止和随机化配置，仅增加 `proprioception_noised`、`mid360_depth` 和 10Hz Mid360 传感器
+- **DAgger 训练档**：`teacher_driving=False`，学生驱动全部环境，教师动作作为标签；live 与 replay 共同训练
+- **资产质量策略**：Mid360 采用质量中性替换；Orin NX 额外计入；D435X2 先按总成替换计算质量差，再叠加 Orin NX
+- **组件碰撞策略**：原始 CAD 碰撞关闭，安装板和传感器使用组件局部 Shape；最终仍需通过 GUI collision guide 和实际接触场景验证
+- **验证要求**：新增模型必须同时通过结构检查、PhysX 质量/COM 检查、Hydra 渲染检查和重复构建一致性检查
+
+---
+
 ## v0.1.8 (2026-08-17 ~ 10-12)
 
 ### 新增功能
