@@ -68,6 +68,9 @@ def main() -> None:
             print(f"after_{args.steps}_steps_angular_velocity={angular_velocity.tolist()}")
             finite = torch.isfinite(linear_velocity).all().item() and torch.isfinite(angular_velocity).all().item()
             print(f"finite={finite}")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":

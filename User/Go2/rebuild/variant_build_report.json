@@ -1,0 +1,288 @@
+{
+  "template_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/Go2HeadMid360/go2_mid360.usd",
+  "variants": [
+    {
+      "variant": "nx_mid360",
+      "rebuilt_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/rebuild/rebuilt/go2_orin_nx_mid360/go2_orin_nx_mid360.usd",
+      "official_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/Go2HeadMid360/go2_orin_nx_mid360.usd",
+      "template_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/Go2HeadMid360/go2_mid360.usd",
+      "source_old_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/rebuild/originals/go2_orin_nx_mid360.pre-v019.usd",
+      "source_old_sha256": "874e4eb514b2f8b5f50fde3d703d55d77ce82938025bd0b5b8ac2dd64c2c0f0d",
+      "removed_paths": [],
+      "visual_cleanup": {
+        "cleaned_meshes": [],
+        "removed_attributes": []
+      },
+      "components": [
+        {
+          "key": "orin_nx",
+          "path": "/go2_description/base/OrinNxLoader",
+          "reference": "./orin_nx_loader.usd",
+          "source_prim": "/orin_nx_loader/orin_nx_loader",
+          "mass_kg": 1.1944999694824219,
+          "com_in_base_m": [
+            -0.027895565643310544,
+            -4.79011535644524e-05,
+            0.10956370460510254
+          ],
+          "local_center_mm": [
+            -0.047901153564453125,
+            3.255565643310547,
+            8.193704605102539
+          ],
+          "local_size_mm": [
+            186.70012664794922,
+            188.0000228881836,
+            121.91186141967773
+          ],
+          "collision_proxy": "/go2_description/base/OrinNxLoader/OrinNxCollision",
+          "disabled_raw_collisions": [
+            "/go2_description/base/OrinNxLoader/tn__aaa0ab9"
+          ]
+        }
+      ],
+      "mass_update": {
+        "source_base_mass_kg": 6.921000003814697,
+        "source_base_com_m": [
+          0.021111996844410896,
+          0.0,
+          -0.005365999881178141
+        ],
+        "source_base_diagonal_inertia": [
+          0.024453086778521538,
+          0.09807711839675903,
+          0.10702679306268692
+        ],
+        "merged_base_mass_kg": 8.11549997329712,
+        "merged_base_com_m": [
+          0.013898697344859786,
+          -7.050449961084163e-06,
+          0.01155021340860039
+        ],
+        "merged_base_diagonal_inertia": [
+          0.037683172177169454,
+          0.10969872856716942,
+          0.11397961117535495
+        ],
+        "merged_base_principal_axes": [
+          0.7088209986686707,
+          -0.7047664523124695,
+          0.020386775955557823,
+          0.02148064598441124
+        ],
+        "mass_adjustments": [
+          {
+            "com_m": [
+              -0.027895565643310544,
+              -4.79011535644524e-05,
+              0.10956370460510254
+            ],
+            "mass_kg": 1.1944999694824219
+          }
+        ]
+      }
+    },
+    {
+      "variant": "nx_d435x2",
+      "rebuilt_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/rebuild/rebuilt/go2_orin_nx_d435x2/go2_orin_nx_d435x2.usd",
+      "official_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/Go2HeadD435X2/go2_orin_nx_d435x2.usd",
+      "template_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/Go2HeadMid360/go2_mid360.usd",
+      "source_old_asset": "/home/robot/Isaac/IsaacLab2.3/User/Go2/rebuild/originals/go2_orin_nx_d435x2.pre-v019.usd",
+      "source_old_sha256": "feebdd03e5daa3173051bc98d25840e89ebcfafe0e0761b58716edc6c26f5ca0",
+      "removed_paths": [
+        "/go2_description/base/HeadMid360Loader",
+        "/go2_description/base/HeadMid360"
+      ],
+      "visual_cleanup": {
+        "cleaned_meshes": [],
+        "removed_attributes": []
+      },
+      "components": [
+        {
+          "key": "orin_nx",
+          "path": "/go2_description/base/OrinNxLoader",
+          "reference": "./orin_nx_loader.usd",
+          "source_prim": "/orin_nx_loader/orin_nx_loader",
+          "mass_kg": 1.1944999694824219,
+          "com_in_base_m": [
+            -0.027895565643310544,
+            -4.79011535644524e-05,
+            0.10956370460510254
+          ],
+          "local_center_mm": [
+            -0.047901153564453125,
+            3.255565643310547,
+            8.193704605102539
+          ],
+          "local_size_mm": [
+            186.70012664794922,
+            188.0000228881836,
+            121.91186141967773
+          ],
+          "collision_proxy": "/go2_description/base/OrinNxLoader/OrinNxCollision",
+          "disabled_raw_collisions": [
+            "/go2_description/base/OrinNxLoader/tn__aaa0ab9"
+          ]
+        },
+        {
+          "key": "d435_loader",
+          "path": "/go2_description/base/HeadD435X2Loader",
+          "reference": "./d435x2_loader.usd",
+          "source_prim": "/d435x2_loader/d435x2_loader",
+          "mass_kg": 0.4429463744163513,
+          "com_in_base_m": [
+            0.289387291639505,
+            -0.005741021297752931,
+            0.1271052324695856
+          ],
+          "local_center_mm": [
+            -3.7810211181640625,
+            -8.597294807434082,
+            -3.2847671508789062
+          ],
+          "local_size_mm": [
+            116.39998626708984,
+            74.7335033416748,
+            153.2873077392578
+          ],
+          "collision_proxy": "/go2_description/base/HeadD435X2Loader/D435X2MountCollision",
+          "disabled_raw_collisions": [
+            "/go2_description/base/HeadD435X2Loader/tn__aaa0ab9"
+          ]
+        },
+        {
+          "key": "d435_cam0",
+          "path": "/go2_description/base/HeadD435Cam0",
+          "reference": "./d435.usd",
+          "source_prim": "/d435/d435",
+          "mass_kg": 0.07199999690055847,
+          "com_in_base_m": [
+            0.2710004074276094,
+            -0.002411551080204152,
+            0.11900718255710828
+          ],
+          "local_center_mm": [
+            4.334972381591797,
+            -0.02299976348876953,
+            0.15302181243896484
+          ],
+          "local_size_mm": [
+            89.9145736694336,
+            25.052093505859375,
+            24.999958038330078
+          ],
+          "collision_proxy": "/go2_description/base/HeadD435Cam0/CameraCollision",
+          "disabled_raw_collisions": [
+            "/go2_description/base/HeadD435Cam0/tn__aaa0ab9"
+          ]
+        },
+        {
+          "key": "d435_cam1",
+          "path": "/go2_description/base/HeadD435Cam1",
+          "reference": "./d435.usd",
+          "source_prim": "/d435/d435",
+          "mass_kg": 0.07199999690055847,
+          "com_in_base_m": [
+            0.30220573101695,
+            -0.0024150276184085988,
+            0.176563645861072
+          ],
+          "local_center_mm": [
+            4.334972381591797,
+            -0.02299976348876953,
+            0.15302181243896484
+          ],
+          "local_size_mm": [
+            89.9145736694336,
+            25.052093505859375,
+            24.999958038330078
+          ],
+          "collision_proxy": "/go2_description/base/HeadD435Cam1/CameraCollision",
+          "disabled_raw_collisions": [
+            "/go2_description/base/HeadD435Cam1/tn__aaa0ab9"
+          ]
+        }
+      ],
+      "mass_update": {
+        "source_base_mass_kg": 6.921000003814697,
+        "source_base_com_m": [
+          0.021111996844410896,
+          0.0,
+          -0.005365999881178141
+        ],
+        "source_base_diagonal_inertia": [
+          0.024453086778521538,
+          0.09807711839675903,
+          0.10702679306268692
+        ],
+        "merged_base_mass_kg": 8.15628632903099,
+        "merged_base_com_m": [
+          0.015052505351714126,
+          -0.00036177721953333783,
+          0.0253121001121491
+        ],
+        "merged_base_diagonal_inertia": [
+          0.03291728910105417,
+          0.12007034595461336,
+          0.12061205115151806
+        ],
+        "merged_base_principal_axes": [
+          0.0941161960363388,
+          0.9821601510047913,
+          -0.019778093323111534,
+          0.16159334778785706
+        ],
+        "mass_adjustments": [
+          {
+            "com_m": [
+              -0.027895565643310544,
+              -4.79011535644524e-05,
+              0.10956370460510254
+            ],
+            "mass_kg": 1.1944999694824219
+          },
+          {
+            "com_m": [
+              0.289387291639505,
+              -0.005741021297752931,
+              0.1271052324695856
+            ],
+            "mass_kg": 0.4429463744163513
+          },
+          {
+            "com_m": [
+              0.2710004074276094,
+              -0.002411551080204152,
+              0.11900718255710828
+            ],
+            "mass_kg": 0.07199999690055847
+          },
+          {
+            "com_m": [
+              0.30220573101695,
+              -0.0024150276184085988,
+              0.176563645861072
+            ],
+            "mass_kg": 0.07199999690055847
+          },
+          {
+            "com_m": [
+              0.2857495042384347,
+              1.3103485107271748e-06,
+              -0.06251644203199577
+            ],
+            "mass_kg": -0.27616000175476074
+          },
+          {
+            "com_m": [
+              0.2983838494269573,
+              1.0002136230468567e-05,
+              -0.06618717563551613
+            ],
+            "mass_kg": -0.27000001072883606
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -201,10 +201,18 @@ def strip_original_l1_visual(props_path: Path) -> dict[str, int]:
         new_subset_faces = [old_to_new_face[index] for index in old_subset_faces if index in old_to_new_face]
         subset.GetIndicesAttr().Set(new_subset_faces)
 
-    # The imported mesh uses export-only UV arrays but all materials are constant-color.
-    for attribute in list(mesh_prim.GetAuthoredAttributes()):
-        if attribute.GetName().startswith("primvars:st"):
-            mesh_prim.RemoveProperty(attribute.GetName())
+    # The imported meshes use export-only UV arrays but all materials are constant-color.
+    cleaned_uv_meshes = []
+    for visual_prim in stage.Traverse():
+        if not visual_prim.IsA(UsdGeom.Mesh):
+            continue
+        removed_uv = False
+        for attribute in list(visual_prim.GetAuthoredAttributes()):
+            if attribute.GetName().startswith("primvars:st"):
+                visual_prim.RemoveProperty(attribute.GetName())
+                removed_uv = True
+        if removed_uv:
+            cleaned_uv_meshes.append(str(visual_prim.GetPath()))
 
     new_points = [points[index] for index in kept_corners]
     new_normals = [normals[index] for index in kept_corners]
@@ -220,6 +228,7 @@ def strip_original_l1_visual(props_path: Path) -> dict[str, int]:
         "removed_components": len(removed_roots),
         "removed_faces": face_count - len(keep_faces),
         "remaining_faces": len(keep_faces),
+        "cleaned_uv_meshes": cleaned_uv_meshes,
     }
 
 

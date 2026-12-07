@@ -23,3 +23,29 @@ No trustworthy public L1-plus-protective-cover mass was found in the local
 project or online searches. The fallback therefore assumes the original L1
 assembly and the Mid360 assembly have equivalent total mass. The component mass
 and estimated COM are recorded in `build_report.json` for later refinement.
+
+## Orin NX variants
+
+`build_variant_assets.py` uses the repaired `go2_mid360.usd` as its base template
+and creates two deployable variants:
+
+- `go2_orin_nx_mid360.usd`: Mid360 plus Orin NX.
+- `go2_orin_nx_d435x2.usd`: two D435 cameras plus Orin NX.
+
+The pre-rebuild assets are preserved under `originals/` and are the stable source
+for component placement on repeated builds. The script also disables raw CAD
+collisions, adds component-local Box collision proxies, merges payload mass and
+inertia into `base`, and removes invalid constant-color UV face variables from
+the shared chassis props.
+
+```bash
+USD_LIB_DIR=$(find -L _isaac_sim/extscache -maxdepth 1 -type d -name 'omni.usd.libs-*' | head -n1)
+PYTHONPATH="$USD_LIB_DIR:${PYTHONPATH:-}" \
+LD_LIBRARY_PATH="$USD_LIB_DIR/bin:${LD_LIBRARY_PATH:-}" \
+./_isaac_sim/python.sh User/Go2/rebuild/build_variant_assets.py --variant all
+```
+
+The generated assets and previews are written under
+`rebuilt/go2_orin_nx_mid360/` and `rebuilt/go2_orin_nx_d435x2/`. Their component,
+collision, mass, and inertia details are recorded in
+`variant_build_report.json`.

@@ -40,10 +40,10 @@ GO2_MID360_USD_PATH = str(GO2_ROOT / "Go2HeadMid360" / "go2_mid360.usd")
 """Path to the simplified Go2 USD with a Mid-360 sensor and no Orin NX payload."""
 
 GO2_MID360_NX_USD_PATH = str(GO2_ROOT / "Go2HeadMid360" / "go2_orin_nx_mid360.usd")
-"""Path to the legacy Go2 USD with Mid-360 and Orin NX payloads."""
+"""Path to the repaired Go2 USD with Mid-360 and Orin NX payloads."""
 
 GO2_D435X2_USD_PATH = str(GO2_ROOT / "Go2HeadD435X2" / "go2_orin_nx_d435x2.usd")
-"""Path to the custom Go2 robot USD with two D435 sensors."""
+"""Path to the repaired Go2 robot USD with two D435 sensors and an Orin NX payload."""
 
 MID360_CSV_PATH = str(USER_ROOT / "ScanCSV" / "Mid360" / "mid360.csv")
 """Path to the Mid-360 scan pattern CSV."""
