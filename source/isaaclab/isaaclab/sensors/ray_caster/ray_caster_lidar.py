@@ -45,6 +45,7 @@ class RayCasterLidar(MultiMeshRayCaster):
         super().__init__(cfg)
         # override data container with LiDAR-specific one
         self._data = RayCasterBoxData()
+        self._ray_point_marker_indices = torch.Tensor([])
 
         # check the data box clip params setting
         if self.cfg.data_box_clip is not None:
@@ -302,7 +303,17 @@ class RayCasterLidar(MultiMeshRayCaster):
         self._data.frame_id = self._frame
 
     def _debug_vis_callback(self, event):
-        viz_points = self._data.ray_hits_w[self._data.ray_hits_mask].view(-1, 3)
-        viz_points = viz_points[~torch.any(torch.isinf(viz_points), dim=1)]
-        if viz_points is not None and viz_points.shape[0] >= 1:
-            self.ray_visualizer.visualize(viz_points)
+        viz_points = self._data.ray_hits_w.reshape(-1, 3)
+        valid = ~torch.any(torch.isinf(viz_points), dim=1)
+        viz_points = viz_points[valid]
+        marker_indices = self._ray_point_marker_indices.flatten()
+        if viz_points.shape[0] >= 1:
+            if marker_indices.numel() == valid.numel():
+                self.ray_visualizer.visualize(
+                    viz_points, marker_indices=marker_indices[valid].to(torch.int16)
+                )
+            else:
+                self.ray_visualizer.visualize(viz_points)
+
+    def _set_vis_attention(self, attention: torch.Tensor):
+        self._ray_point_marker_indices = attention.to(self.device).clone()

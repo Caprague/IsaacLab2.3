@@ -10,6 +10,8 @@ from .mlp import MLP
 from .normalization import EmpiricalDiscountedVariationNormalization, EmpiricalNormalization
 
 from .mha import MHA
+from .mh_mita import MHMiTA
+from .ame2_encoder import AME2Encoder
 from .scan_cnn_encoder import ScanCNNEncoder
 from .depth_image_encoder import DepthImageEncoder
 from .teacher_encoders import HeightScanEncoder, PrivilegeEncoder
@@ -23,6 +25,8 @@ __all__ = [
     "HiddenState",
     "Memory",
     "MHA",
+    "MHMiTA",
+    "AME2Encoder",
     "ScanCNNEncoder",
     "DepthImageEncoder",
     "HeightScanEncoder",

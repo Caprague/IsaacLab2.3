@@ -11,5 +11,13 @@ from .distillation_dagger import DistillationDaggerAlign
 from .ppo import PPO
 
 from .ppo_attention import PPOAttention
+from .attention_distillation import AttentionDistillation
 
-__all__ = ["PPO", "Distillation", "DistillationAlign", "DistillationDaggerAlign", "PPOAttention"]
+__all__ = [
+    "PPO",
+    "Distillation",
+    "DistillationAlign",
+    "DistillationDaggerAlign",
+    "PPOAttention",
+    "AttentionDistillation",
+]

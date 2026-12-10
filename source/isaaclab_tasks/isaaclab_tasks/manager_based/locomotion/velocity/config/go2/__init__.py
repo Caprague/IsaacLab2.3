@@ -283,6 +283,104 @@ gym.register(
 )
 
 # -------------------------------------------------------------------------------------------------------
+# Attention Walk - Mid360Depth 10Hz
+gym.register(
+    id="Go2-Loco-Attention-Walk-Mid360Depth-10Hz-Stage1Teacher",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_attention_walk_mid360_depth_10hz_cfg:"
+            "Go2AttentionMid360EnvCfg_Stage1Teacher"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg_attention_walk_mid360_depth_10hz:"
+            "UnitreeGo2LocoSkillPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="Go2-Loco-Attention-Walk-Mid360Depth-10Hz-Stage2Teacher",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_attention_walk_mid360_depth_10hz_cfg:"
+            "Go2AttentionMid360EnvCfg_Stage2Teacher"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg_attention_walk_mid360_depth_10hz:"
+            "UnitreeGo2LocoSkillPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="Go2-Loco-Attention-Walk-Mid360Depth-10Hz-Stage3Teacher",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_attention_walk_mid360_depth_10hz_cfg:"
+            "Go2AttentionMid360EnvCfg_Stage3Teacher"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg_attention_walk_mid360_depth_10hz:"
+            "UnitreeGo2LocoSkillPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="Go2-Loco-Attention-Walk-Mid360Depth-10Hz-Stage3Teacher-Play",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_attention_walk_mid360_depth_10hz_cfg:"
+            "Go2AttentionMid360EnvCfg_Stage3TeacherPlay"
+        ),
+        "rsl_rl_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_ppo_cfg_attention_walk_mid360_depth_10hz:"
+            "UnitreeGo2LocoSkillPPORunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="Go2-Loco-Attention-Walk-Mid360Depth-10Hz-Stage4Student",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_attention_walk_mid360_depth_10hz_cfg:"
+            "Go2AttentionMid360EnvCfg_Stage4Student"
+        ),
+        "rsl_rl_distillation_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_distillation_cfg_attention_walk_mid360_depth_10hz:"
+            "UnitreeGo2LocoSkillDistillationRunnerCfg"
+        ),
+    },
+)
+
+gym.register(
+    id="Go2-Loco-Attention-Walk-Mid360Depth-10Hz-Play",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.go2_loco_attention_walk_mid360_depth_10hz_cfg:"
+            "Go2AttentionMid360EnvCfg_Play"
+        ),
+        "rsl_rl_distillation_cfg_entry_point": (
+            f"{agents.__name__}.rsl_rl_distillation_cfg_attention_walk_mid360_depth_10hz:"
+            "UnitreeGo2LocoSkillDistillationRunnerCfg"
+        ),
+    },
+)
+
+# -------------------------------------------------------------------------------------------------------
 # Zero Agent
 gym.register(
     id="Go2-Zero-Agent",

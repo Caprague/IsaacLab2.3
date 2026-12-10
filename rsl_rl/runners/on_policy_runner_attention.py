@@ -15,7 +15,12 @@ from collections import deque
 import rsl_rl
 from rsl_rl.algorithms import PPOAttention
 from rsl_rl.env import VecEnv
-from rsl_rl.modules import ActorCriticAttention, resolve_rnd_config, resolve_symmetry_config
+from rsl_rl.modules import (
+    ActorCriticAttention,
+    ActorCriticAttentionAME2,
+    resolve_rnd_config,
+    resolve_symmetry_config,
+)
 from rsl_rl.utils import resolve_obs_groups, store_code_state
 
 

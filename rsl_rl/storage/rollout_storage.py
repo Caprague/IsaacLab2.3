@@ -60,7 +60,7 @@ class RolloutStorage:
         self.dones = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device).byte()
 
         # For distillation
-        if training_type == "distillation":
+        if training_type in ("distillation", "attention_distillation"):
             self.student_actions = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
             self.privileged_actions = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
             self.teacher_drive_mask = torch.zeros(
@@ -70,7 +70,7 @@ class RolloutStorage:
             self.terrain_level = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
 
         # For reinforcement learning
-        if training_type == "rl":
+        if training_type in ("rl", "attention_distillation"):
             self.values = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
             self.actions_log_prob = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
             self.mu = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
@@ -97,7 +97,7 @@ class RolloutStorage:
         self.dones[self.step].copy_(transition.dones.view(-1, 1))
 
         # For distillation
-        if self.training_type == "distillation":
+        if self.training_type in ("distillation", "attention_distillation"):
             student_actions = transition.student_actions
             if student_actions is None:
                 student_actions = transition.actions
@@ -111,7 +111,7 @@ class RolloutStorage:
                 self.terrain_level[self.step].copy_(transition.terrain_level.view(-1, 1))
 
         # For reinforcement learning
-        if self.training_type == "rl":
+        if self.training_type in ("rl", "attention_distillation"):
             self.values[self.step].copy_(transition.values)
             self.actions_log_prob[self.step].copy_(transition.actions_log_prob.view(-1, 1))
             self.mu[self.step].copy_(transition.action_mean)
@@ -202,7 +202,7 @@ class RolloutStorage:
 
     # For reinforcement learning with feedforward networks
     def mini_batch_generator(self, num_mini_batches: int, num_epochs: int = 8) -> Generator:
-        if self.training_type != "rl":
+        if self.training_type not in ("rl", "attention_distillation"):
             raise ValueError("This function is only available for reinforcement learning training.")
         batch_size = self.num_envs * self.num_transitions_per_env
         mini_batch_size = batch_size // num_mini_batches

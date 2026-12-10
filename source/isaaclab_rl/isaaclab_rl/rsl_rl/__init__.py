@@ -25,3 +25,6 @@ from .vecenv_wrapper import RslRlVecEnvWrapper
 from .rl_cfg_attention import *
 from .exporter_attention import export_policy_as_jit_attention
 from .vecenv_wrapper_attention import RslRlVecEnvWrapperAttention
+
+from .rl_cfg_attention_mid360 import *
+from .exporter_attention_mid360 import export_policy_as_attention_mid360

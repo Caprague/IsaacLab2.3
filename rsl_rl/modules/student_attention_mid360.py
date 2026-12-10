@@ -1,0 +1,263 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers.
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Deployable AME-2 student with raw LiDAR points and MH-MiTA encoding."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+from tensordict import TensorDict
+from torch.distributions import Normal
+
+from rsl_rl.networks import AME2Encoder, MHMiTA, MLP
+from rsl_rl.modules.actor_critic_attention_mid360 import ActorCriticAttentionAME2
+
+
+class StudentAttentionAME2(nn.Module):
+    """Student policy distilling from an AME-2 teacher."""
+
+    is_recurrent: bool = False
+
+    def __init__(
+        self,
+        obs: TensorDict,
+        obs_groups: dict[str, list[str]],
+        num_actions: int,
+        *,
+        point_obs_group: str = "mid360_points",
+        point_mask_obs_group: str = "mid360_points_mask",
+        proprio_obs_group: str = "proprioception_noised",
+        point_dim: int = 3,
+        state_embedding_dim: int = 64,
+        map_embedding_dim: int = 64,
+        mha_embed_dim: int = 64,
+        mha_num_heads: int = 8,
+        mha_dropout: float = 0.05,
+        mh_mita_landmarks: int = 32,
+        mh_mita_top_k: int = 32,
+        mh_mita_routed_experts: int = 1,
+        actor_hidden_dims: list[int] = [512, 256, 128],
+        critic_hidden_dims: list[int] = [512, 256, 128],
+        teacher_hidden_dims: list[int] = [512, 256, 128],
+        activation: str = "elu",
+        init_noise_std: float = 1.0,
+        noise_std_type: str = "scalar",
+        **kwargs,
+    ) -> None:
+        if kwargs:
+            print(
+                "StudentAttentionAME2 got unexpected arguments, which will be ignored: "
+                + str(sorted(kwargs))
+            )
+        super().__init__()
+        self.obs_groups = obs_groups
+        self.point_obs_group = point_obs_group
+        self.point_mask_obs_group = point_mask_obs_group
+        self.proprio_obs_group = proprio_obs_group
+        self.point_dim = point_dim
+
+        proprio_dim = obs[proprio_obs_group].numel() // obs[proprio_obs_group].shape[0]
+        self.student_state_mlp = MLP(
+            input_dim=proprio_dim,
+            output_dim=state_embedding_dim,
+            hidden_dims=[256, 128],
+            activation=activation,
+        )
+        self.student_point_mlp = MLP(
+            input_dim=point_dim,
+            output_dim=mha_embed_dim,
+            hidden_dims=[64],
+            activation=activation,
+        )
+        self.student_mh_mita = MHMiTA(
+            dim=mha_embed_dim,
+            num_heads=mha_num_heads,
+            num_landmarks=mh_mita_landmarks,
+            top_k=mh_mita_top_k,
+            routed_experts=mh_mita_routed_experts,
+            attention_dropout=mha_dropout,
+        )
+        self.student_terrain_encoder = AME2Encoder(
+            point_dim=mha_embed_dim,
+            state_dim=state_embedding_dim,
+            attention_dim=mha_embed_dim,
+            map_dim=map_embedding_dim,
+            num_heads=mha_num_heads,
+            dropout=mha_dropout,
+            activation=activation,
+        )
+        self.student_actor = MLP(
+            input_dim=state_embedding_dim + map_embedding_dim,
+            output_dim=num_actions,
+            hidden_dims=actor_hidden_dims,
+            activation=activation,
+        )
+        num_critic_obs = 0
+        for group in obs_groups["critic"]:
+            num_critic_obs += obs[group].shape[-1]
+        self.student_critic = MLP(
+            input_dim=num_critic_obs,
+            output_dim=1,
+            hidden_dims=critic_hidden_dims,
+            activation=activation,
+        )
+
+        self.teacher = ActorCriticAttentionAME2(
+            obs,
+            {"basic": obs_groups["teacher_basic"], "scan": obs_groups["teacher_scan"], "critic": obs_groups["critic"]},
+            num_actions,
+            map_obs_group=obs_groups["teacher_scan"][0],
+            state_embedding_dim=state_embedding_dim,
+            map_embedding_dim=map_embedding_dim,
+            mha_embed_dim=mha_embed_dim,
+            mha_num_heads=mha_num_heads,
+            mha_dropout=mha_dropout,
+            actor_hidden_dims=teacher_hidden_dims,
+            critic_hidden_dims=critic_hidden_dims,
+            activation=activation,
+            init_noise_std=init_noise_std,
+        )
+        self.teacher.eval()
+        for parameter in self.teacher.parameters():
+            parameter.requires_grad = False
+        self.loaded_teacher = False
+
+        self.noise_std_type = noise_std_type
+        if noise_std_type == "scalar":
+            self.std = nn.Parameter(init_noise_std * torch.ones(num_actions))
+        elif noise_std_type == "log":
+            self.log_std = nn.Parameter(torch.log(init_noise_std * torch.ones(num_actions)))
+        else:
+            raise ValueError(f"Unknown standard deviation type: {noise_std_type}")
+        self.distribution: Normal | None = None
+        self._last_map_embedding: torch.Tensor | None = None
+        self._last_attention: torch.Tensor | None = None
+        Normal.set_default_validate_args(False)
+
+    def _student_encode(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        proprio = obs[self.proprio_obs_group].reshape(obs[self.proprio_obs_group].shape[0], -1)
+        points = obs[self.point_obs_group]
+        mask = obs[self.point_mask_obs_group].to(torch.bool)
+        state_embedding = self.student_state_mlp(proprio)
+        local_features = self.student_point_mlp(points)
+        refined = self.student_mh_mita(local_features, padding_mask=mask)
+        map_embedding, attention = self.student_terrain_encoder.encode_from_features(
+            refined, mask, state_embedding
+        )
+        self._last_map_embedding = map_embedding
+        self._last_attention = attention
+        return state_embedding, map_embedding, attention
+
+    def _update_distribution(self, obs: TensorDict) -> None:
+        state_embedding, map_embedding, _ = self._student_encode(obs)
+        mean = self.student_actor(torch.cat((state_embedding, map_embedding), dim=-1))
+        std = self.std.expand_as(mean) if self.noise_std_type == "scalar" else self.log_std.exp().expand_as(mean)
+        self.distribution = Normal(mean, std)
+
+    def act(self, obs: TensorDict, **kwargs) -> torch.Tensor:
+        self._update_distribution(obs)
+        assert self.distribution is not None
+        return self.distribution.sample()
+
+    def act_inference(self, obs: TensorDict) -> torch.Tensor:
+        state_embedding, map_embedding, _ = self._student_encode(obs)
+        return self.student_actor(torch.cat((state_embedding, map_embedding), dim=-1))
+
+    def evaluate(self, obs: TensorDict, **kwargs) -> torch.Tensor:
+        critic_obs = torch.cat([obs[group] for group in self.obs_groups["critic"]], dim=-1)
+        return self.student_critic(critic_obs)
+
+    def evaluate_teacher(self, obs: TensorDict) -> torch.Tensor:
+        with torch.no_grad():
+            return self.teacher.act_inference(obs)
+
+    def get_teacher_map_embedding(self, obs: TensorDict) -> torch.Tensor:
+        with torch.no_grad():
+            return self.teacher.get_map_embedding(obs)
+
+    def get_student_map_embedding(self, obs: TensorDict) -> torch.Tensor:
+        _, map_embedding, _ = self._student_encode(obs)
+        return map_embedding
+
+    @property
+    def action_mean(self) -> torch.Tensor:
+        if self.distribution is None:
+            return torch.zeros(1)
+        return self.distribution.mean
+
+    @property
+    def action_std(self) -> torch.Tensor:
+        if self.distribution is None:
+            return self.std.detach() if self.noise_std_type == "scalar" else self.log_std.exp().detach()
+        return self.distribution.stddev
+
+    @property
+    def entropy(self) -> torch.Tensor:
+        if self.distribution is None:
+            return torch.zeros(1)
+        return self.distribution.entropy().sum(dim=-1)
+
+    def get_actions_log_prob(self, actions: torch.Tensor) -> torch.Tensor:
+        assert self.distribution is not None
+        return self.distribution.log_prob(actions).sum(dim=-1)
+
+    @property
+    def mha_attention_weights(self) -> torch.Tensor:
+        if self._last_attention is None:
+            return torch.zeros(1, 1)
+        return self._last_attention
+
+    def reset(self, dones: torch.Tensor | None = None) -> None:
+        return None
+
+    def get_hidden_states(self):
+        return None
+
+    def detach_hidden_states(self, dones: torch.Tensor | None = None) -> None:
+        return None
+
+    def update_normalization(self, obs: TensorDict) -> None:
+        return None
+
+    def train(self, mode: bool = True) -> "StudentAttentionAME2":
+        super().train(mode)
+        self.teacher.eval()
+        return self
+
+    def load_state_dict(self, state_dict, strict: bool = True):
+        if any("student_" in key for key in state_dict):
+            student_keys = {
+                key[len("student_") :]: value for key, value in state_dict.items() if key.startswith("student_")
+            }
+            for name, module in (
+                ("state_mlp", self.student_state_mlp),
+                ("point_mlp", self.student_point_mlp),
+                ("mh_mita", self.student_mh_mita),
+                ("terrain_encoder", self.student_terrain_encoder),
+                ("actor", self.student_actor),
+                ("critic", self.student_critic),
+            ):
+                sub_state = {
+                    key[len(name) + 1 :]: value for key, value in student_keys.items() if key.startswith(name + ".")
+                }
+                if sub_state:
+                    module.load_state_dict(sub_state, strict=strict)
+            if "std" in student_keys:
+                self.std.data.copy_(student_keys["std"])
+            self.loaded_teacher = True
+            return True
+
+        teacher_keys = {
+            key[len("teacher.") :]: value for key, value in state_dict.items() if key.startswith("teacher.")
+        }
+        if teacher_keys:
+            self.teacher.load_state_dict(teacher_keys, strict=False)
+        else:
+            self.teacher.load_state_dict(state_dict, strict=False)
+        self.teacher.eval()
+        self.loaded_teacher = True
+        return False
+

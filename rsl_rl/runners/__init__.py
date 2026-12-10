@@ -9,5 +9,11 @@ from .on_policy_runner import OnPolicyRunner  # noqa: I001
 from .distillation_runner import DistillationRunner
 
 from .on_policy_runner_attention import OnPolicyRunnerAttention  # isort:skip
+from .attention_distillation_runner import AttentionDistillationRunner  # isort:skip
 
-__all__ = ["OnPolicyRunner", "DistillationRunner", "OnPolicyRunnerAttention"]
+__all__ = [
+    "OnPolicyRunner",
+    "DistillationRunner",
+    "OnPolicyRunnerAttention",
+    "AttentionDistillationRunner",
+]

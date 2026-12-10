@@ -17,6 +17,8 @@ from .student_teacher_depth_image_recurrent import StudentTeacherDepthImageRecur
 from .symmetry import resolve_symmetry_config
 
 from .actor_critic_attention import ActorCriticAttention
+from .actor_critic_attention_mid360 import ActorCriticAttentionAME2
+from .student_attention_mid360 import StudentAttentionAME2
 
 __all__ = [
     "ActorCritic",
@@ -24,6 +26,8 @@ __all__ = [
     "ActorCriticRecurrent",
     "ActorCriticDepthImage",
     "ActorCriticAttention",
+    "ActorCriticAttentionAME2",
+    "StudentAttentionAME2",
     "RandomNetworkDistillation",
     "StudentTeacher",
     "StudentTeacherRecurrent",
