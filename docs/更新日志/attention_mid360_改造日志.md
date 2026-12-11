@@ -211,3 +211,12 @@
 - 路由专家 `top_k` 由 32 降为 8：187 个地形 token 下，8 slot × 8 = 64 < 187，
   恢复 MiTA 的稀疏压缩/路由区分度，并减少 gather 计算与显存；教师与学生同步修改，
   对应模块默认值与 cfg 默认值一并更新。
+
+### 训练视频改为周期短时渲染
+- `train_attention_mid360.py` 开启 `--video` 时不再全程实时渲染：把环境
+  `sim.render_interval` 拉大以关闭每步自动渲染，仅在 `RecordVideo` 触发的短
+  记录窗口内通过 `render(recompute=True)` 强制渲染并保存视频。
+- 默认 `--video_interval` 由 5000 上调为 20000；云训练指令同步加 `--video`，
+  run_name/日志名由 `no_video` 改为 `video`。
+- 验证：`--video --video_interval 1 --video_length 5` 的 4 环境 1 轮冒烟通过，
+  生成 `videos/train/rl-video-step-*.mp4`。

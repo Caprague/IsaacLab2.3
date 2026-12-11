@@ -21,10 +21,26 @@ from isaaclab.app import AppLauncher  # noqa: E402
 
 import cli_args  # isort: skip
 
+
+class _RecomputeRenderWrapper(gym.Wrapper):
+    """Force a fresh render whenever the video recorder requests a frame.
+
+    The underlying environment disables its per-step render loop while video is
+    enabled, so a plain ``env.render()`` would return a stale frame.  This
+    wrapper turns the recorder's request into ``env.render(recompute=True)``.
+    """
+
+    def __init__(self, env: gym.Env) -> None:
+        super().__init__(env)
+
+    def render(self):
+        return self.env.unwrapped.render(recompute=True)
+
+
 parser = argparse.ArgumentParser(description="Train the AME-2 Mid360 attention pipeline.")
 parser.add_argument("--video", action="store_true", default=False, help="Record videos during training.")
 parser.add_argument("--video_length", type=int, default=250, help="Length of the recorded video.")
-parser.add_argument("--video_interval", type=int, default=5000, help="Interval between video recordings.")
+parser.add_argument("--video_interval", type=int, default=20000, help="Interval between video recordings.")
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument("--agent", type=str, default="rsl_rl_cfg_entry_point", help="Agent config entry point.")
@@ -108,8 +124,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfgAttention):
         if required_teacher_stage:
             _validate_teacher_checkpoint_stage(resume_path, required_teacher_stage)
 
+    if args_cli.video:
+        # Disable the environment's per-step render loop.  Rendering happens only
+        # for the short recording windows requested by the RecordVideo wrapper.
+        env_cfg.sim.render_interval = 10**9
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     if args_cli.video:
+        env = _RecomputeRenderWrapper(env)
         env = gym.wrappers.RecordVideo(
             env,
             os.path.join(log_dir, "videos", "train"),
