@@ -73,6 +73,11 @@ def _validate_teacher_checkpoint_stage(checkpoint_path: str, required_stage: str
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfgAttention):
     agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
+    # The teacher agent config is shared by Stage1/2/3, so record the actual
+    # environment stage in the dumped ``params/agent.yaml``.  Stage4 validates
+    # this field when selecting a Stage3 teacher checkpoint.
+    if hasattr(env_cfg, "stage") and hasattr(agent_cfg, "env_stage"):
+        agent_cfg.env_stage = env_cfg.stage
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
     agent_cfg.max_iterations = (
         args_cli.max_iterations if args_cli.max_iterations is not None else agent_cfg.max_iterations
