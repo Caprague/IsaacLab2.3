@@ -23,18 +23,25 @@ import cli_args  # isort: skip
 
 
 class _RecomputeRenderWrapper(gym.Wrapper):
-    """Force a fresh render whenever the video recorder requests a frame.
+    """Render on demand when the video recorder requests a frame.
 
-    The underlying environment disables its per-step render loop while video is
-    enabled, so a plain ``env.render()`` would return a stale frame.  This
-    wrapper turns the recorder's request into ``env.render(recompute=True)``.
+    The environment's per-step render loop is disabled while video is enabled,
+    so the wrapper explicitly refreshes the simulator and reads a fresh frame
+    from the camera annotator.  A few retries absorb the renderer warm-up.
     """
 
     def __init__(self, env: gym.Env) -> None:
         super().__init__(env)
 
     def render(self):
-        return self.env.unwrapped.render(recompute=True)
+        env = self.env.unwrapped
+        frame = None
+        for _ in range(4):
+            env.sim.render()
+            frame = env.render()
+            if frame is not None and frame.size > 0 and float(frame.max()) > 0.0:
+                return frame
+        return frame
 
 
 parser = argparse.ArgumentParser(description="Train the AME-2 Mid360 attention pipeline.")

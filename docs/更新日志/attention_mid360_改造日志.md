@@ -220,3 +220,6 @@
   run_name/日志名由 `no_video` 改为 `video`。
 - 验证：`--video --video_interval 1 --video_length 5` 的 4 环境 1 轮冒烟通过，
   生成 `videos/train/rl-video-step-*.mp4`。
+- 修复视频全黑：`ManagerBasedRLEnv.render(recompute=True)` 在存在 RTX 相机时并
+  不会真正触发渲染，改用 wrapper 显式调用 `env.sim.render()` 后再读相机
+  annotator，并加最多 4 次重试吸收渲染器预热；复验帧 mean≈164、std≈44，非黑。
