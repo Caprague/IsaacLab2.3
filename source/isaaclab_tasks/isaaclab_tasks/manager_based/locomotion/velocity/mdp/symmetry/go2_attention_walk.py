@@ -24,6 +24,7 @@ def compute_symmetric_states(
     env: ManagerBasedRLEnv,
     obs: TensorDict | None = None,
     actions: torch.Tensor | None = None,
+    for_critic: bool = False,
 ):
     """Augments the given observations and actions by applying symmetry transformations.
 
@@ -36,6 +37,8 @@ def compute_symmetric_states(
         env: The environment instance.
         obs: The original observation tensor dictionary. Defaults to None.
         actions: The original actions tensor. Defaults to None.
+        for_critic: If True, only mirror the critic observation groups and return no
+            augmented actions. Defaults to False.
 
     Returns:
         Augmented observations and actions tensors, or None if the respective input was None.
@@ -52,11 +55,12 @@ def compute_symmetric_states(
         obs_aug["proprioception"][:batch_size] = obs["proprioception"][:]
         # -- left-right
         obs_aug["proprioception"][batch_size:] = _transform_proprioception_obs_left_right(env.unwrapped, obs["proprioception"])
-        # mapScans observation group
-        # -- original
-        obs_aug["mapScans"][:batch_size] = obs["mapScans"][:]
-        # -- left-right
-        obs_aug["mapScans"][batch_size:] = _transform_mapScans_3d_obs_left_right(env.unwrapped, obs["mapScans"])
+        if not for_critic:
+            # mapScans observation group (actor only)
+            # -- original
+            obs_aug["mapScans"][:batch_size] = obs["mapScans"][:]
+            # -- left-right
+            obs_aug["mapScans"][batch_size:] = _transform_mapScans_3d_obs_left_right(env.unwrapped, obs["mapScans"])
         # privileged observation group
         # -- original
         obs_aug["privileged"][:batch_size] = obs["privileged"][:]
@@ -67,7 +71,7 @@ def compute_symmetric_states(
         obs_aug = None
 
     # actions
-    if actions is not None:
+    if actions is not None and not for_critic:
         batch_size = actions.shape[0]
         # go2 have 2 different symmetries
         actions_aug = torch.zeros(batch_size * 2, actions.shape[1], device=actions.device)

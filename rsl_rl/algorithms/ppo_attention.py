@@ -216,6 +216,9 @@ class PPOAttention:
             # original batch size
             # we assume policy group is always there and needs augmentation
             original_batch_size = obs_batch.batch_size[0]
+            for_critic_only = self.symmetry.get("for_critic_only", False) if self.symmetry else False
+            critic_obs_batch = None
+            symmetry_loss = None
 
             # check if we should normalize advantages per mini batch
             if self.normalize_advantage_per_mini_batch:
@@ -226,22 +229,30 @@ class PPOAttention:
             if self.symmetry and self.symmetry["use_data_augmentation"]:
                 # augmentation using symmetry
                 data_augmentation_func = self.symmetry["data_augmentation_func"]
-                # returned shape: [batch_size * num_aug, ...]
-                obs_batch, actions_batch = data_augmentation_func(
-                    obs=obs_batch,
-                    actions=actions_batch,
-                    env=self.symmetry["_env"],
-                )
-                # compute number of augmentations per sample
-                # we assume policy group is always there and needs augmentation
-                num_aug = int(obs_batch.batch_size[0] / original_batch_size)
-                # repeat the rest of the batch
-                # -- actor
-                old_actions_log_prob_batch = old_actions_log_prob_batch.repeat(num_aug, 1)
-                # -- critic
-                target_values_batch = target_values_batch.repeat(num_aug, 1)
-                advantages_batch = advantages_batch.repeat(num_aug, 1)
-                returns_batch = returns_batch.repeat(num_aug, 1)
+                if for_critic_only:
+                    # Augment only the critic observation groups; the actor stays original.
+                    critic_obs_batch, _ = data_augmentation_func(
+                        obs=obs_batch,
+                        actions=None,
+                        env=self.symmetry["_env"],
+                        for_critic=True,
+                    )
+                    num_aug = int(critic_obs_batch.batch_size[0] / original_batch_size)
+                    target_values_batch = target_values_batch.repeat(num_aug, 1)
+                    returns_batch = returns_batch.repeat(num_aug, 1)
+                else:
+                    # returned shape: [batch_size * num_aug, ...]
+                    obs_batch, actions_batch = data_augmentation_func(
+                        obs=obs_batch,
+                        actions=actions_batch,
+                        env=self.symmetry["_env"],
+                    )
+                    num_aug = int(obs_batch.batch_size[0] / original_batch_size)
+                    # repeat the rest of the batch
+                    old_actions_log_prob_batch = old_actions_log_prob_batch.repeat(num_aug, 1)
+                    target_values_batch = target_values_batch.repeat(num_aug, 1)
+                    advantages_batch = advantages_batch.repeat(num_aug, 1)
+                    returns_batch = returns_batch.repeat(num_aug, 1)
 
             # Recompute actions log prob and entropy for current batch of transitions
             # Note: we need to do this because we updated the policy with the new parameters
@@ -249,7 +260,10 @@ class PPOAttention:
             self.policy.act(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[0])
             actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
             # -- critic
-            value_batch = self.policy.evaluate(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[1])
+            if for_critic_only:
+                value_batch = self.policy.evaluate(critic_obs_batch)
+            else:
+                value_batch = self.policy.evaluate(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[1])
             # -- entropy
             # we only keep the entropy of the first augmentation (the original one)
             mu_batch = self.policy.action_mean[:original_batch_size]
@@ -315,7 +329,7 @@ class PPOAttention:
             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
 
             # Symmetry loss
-            if self.symmetry:
+            if self.symmetry and not for_critic_only:
                 # obtain the symmetric actions
                 # if we did augmentation before then we don't need to augment again
                 if not self.symmetry["use_data_augmentation"]:
@@ -391,7 +405,7 @@ class PPOAttention:
             if mean_rnd_loss is not None:
                 mean_rnd_loss += rnd_loss.item()
             # -- Symmetry loss
-            if mean_symmetry_loss is not None:
+            if mean_symmetry_loss is not None and symmetry_loss is not None:
                 mean_symmetry_loss += symmetry_loss.item()
 
         # -- For PPO

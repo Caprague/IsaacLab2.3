@@ -49,3 +49,6 @@ class RslRlSymmetryCfg:
 
     mirror_loss_coeff: float = 0.0
     """The weight for the symmetry-mirror loss. Default is 0.0."""
+
+    for_critic_only: bool = False
+    """Whether to apply symmetry augmentation only to the critic. Default is False."""

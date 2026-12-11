@@ -37,7 +37,7 @@ class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlAttentionDistillationRunnerC
         map_embedding_dim=64,
         mha_embed_dim=64,
         slot_num_heads=8,
-        slot_num_slots=16,
+        slot_num_slots=8,
         slot_top_k=32,
         slot_routed_slots=1,
         slot_layers=1,

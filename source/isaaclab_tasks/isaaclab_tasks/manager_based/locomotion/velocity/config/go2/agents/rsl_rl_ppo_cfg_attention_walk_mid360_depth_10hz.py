@@ -56,7 +56,7 @@ class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfgAttentionAME2):
         map_embedding_dim=64,
         mha_embed_dim=64,
         slot_num_heads=8,
-        slot_num_slots=16,
+        slot_num_slots=8,
         slot_top_k=32,
         slot_routed_slots=1,
         slot_layers=1,
@@ -82,6 +82,7 @@ class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfgAttentionAME2):
         rnd_cfg=None,
         symmetry_cfg=RslRlSymmetryCfg(
             use_data_augmentation=True,
+            for_critic_only=True,
             data_augmentation_func=go2_attention_walk.compute_symmetric_states,
         ),
     )
