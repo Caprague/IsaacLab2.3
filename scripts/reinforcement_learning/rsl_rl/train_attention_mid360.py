@@ -22,7 +22,7 @@ from isaaclab.app import AppLauncher  # noqa: E402
 import cli_args  # isort: skip
 
 parser = argparse.ArgumentParser(description="Train the AME-2 Mid360 attention pipeline.")
-parser.add_argument("--video", action="store_true", default=True, help="Record videos during training.")
+parser.add_argument("--video", action="store_true", default=False, help="Record videos during training.")
 parser.add_argument("--video_length", type=int, default=250, help="Length of the recorded video.")
 parser.add_argument("--video_interval", type=int, default=5000, help="Interval between video recordings.")
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
