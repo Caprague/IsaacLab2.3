@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Deployable AME-2 student with raw LiDAR points and MH-MiTA encoding."""
+"""Deployable AME-2 student with raw LiDAR points and slot-based Cross-MiTA."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import torch.nn as nn
 from tensordict import TensorDict
 from torch.distributions import Normal
 
-from rsl_rl.networks import AME2Encoder, MHMiTA, MLP
+from rsl_rl.networks import LSIOEncoder, MLP, SlotMiTAEncoder, TerrainLocalEncoder
 from rsl_rl.modules.actor_critic_attention_mid360 import ActorCriticAttentionAME2
 
 
@@ -34,11 +34,18 @@ class StudentAttentionAME2(nn.Module):
         state_embedding_dim: int = 64,
         map_embedding_dim: int = 64,
         mha_embed_dim: int = 64,
-        mha_num_heads: int = 8,
-        mha_dropout: float = 0.05,
-        mh_mita_landmarks: int = 32,
-        mh_mita_top_k: int = 32,
-        mh_mita_routed_experts: int = 1,
+        slot_num_heads: int = 8,
+        slot_num_slots: int = 16,
+        slot_top_k: int = 32,
+        slot_routed_slots: int = 1,
+        slot_layers: int = 1,
+        slot_dropout: float = 0.05,
+        history_length: int = 20,
+        command_dim: int = 3,
+        lsio_conv_channels: int = 16,
+        lsio_kernel_size: int = 5,
+        lsio_long_dim: int = 64,
+        lsio_short_dim: int = 60,
         actor_hidden_dims: list[int] = [512, 256, 128],
         critic_hidden_dims: list[int] = [512, 256, 128],
         teacher_hidden_dims: list[int] = [512, 256, 128],
@@ -59,34 +66,42 @@ class StudentAttentionAME2(nn.Module):
         self.proprio_obs_group = proprio_obs_group
         self.point_dim = point_dim
 
-        proprio_dim = obs[proprio_obs_group].numel() // obs[proprio_obs_group].shape[0]
-        self.student_state_mlp = MLP(
-            input_dim=proprio_dim,
+        proprio_dim = obs[proprio_obs_group].shape[-1]
+        if obs[proprio_obs_group].ndim != 3 or obs[proprio_obs_group].shape[1] != history_length:
+            raise ValueError(
+                "proprioception observation must be a [B, history_length, proprio_dim] tensor; "
+                f"got {tuple(obs[proprio_obs_group].shape)} with history_length={history_length}"
+            )
+        self.history_length = history_length
+        self.command_dim = command_dim
+        self.student_state_encoder = LSIOEncoder(
+            history_length=history_length,
+            proprio_dim=proprio_dim,
+            command_dim=command_dim,
             output_dim=state_embedding_dim,
-            hidden_dims=[256, 128],
+            conv_channels=lsio_conv_channels,
+            kernel_size=lsio_kernel_size,
+            long_dim=lsio_long_dim,
+            short_dim=lsio_short_dim,
+            hidden_dims=(256, 128),
             activation=activation,
         )
-        self.student_point_mlp = MLP(
-            input_dim=point_dim,
-            output_dim=mha_embed_dim,
-            hidden_dims=[64],
+        self.student_local_encoder = TerrainLocalEncoder(
+            in_channels=point_dim,
+            out_dim=mha_embed_dim,
+            point_hidden_dims=(64,),
             activation=activation,
         )
-        self.student_mh_mita = MHMiTA(
-            dim=mha_embed_dim,
-            num_heads=mha_num_heads,
-            num_landmarks=mh_mita_landmarks,
-            top_k=mh_mita_top_k,
-            routed_experts=mh_mita_routed_experts,
-            attention_dropout=mha_dropout,
-        )
-        self.student_terrain_encoder = AME2Encoder(
-            point_dim=mha_embed_dim,
+        self.student_terrain_encoder = SlotMiTAEncoder(
+            token_dim=mha_embed_dim,
             state_dim=state_embedding_dim,
-            attention_dim=mha_embed_dim,
             map_dim=map_embedding_dim,
-            num_heads=mha_num_heads,
-            dropout=mha_dropout,
+            num_heads=slot_num_heads,
+            num_slots=slot_num_slots,
+            top_k=slot_top_k,
+            routed_slots=slot_routed_slots,
+            slot_layers=slot_layers,
+            dropout=slot_dropout,
             activation=activation,
         )
         self.student_actor = MLP(
@@ -113,8 +128,12 @@ class StudentAttentionAME2(nn.Module):
             state_embedding_dim=state_embedding_dim,
             map_embedding_dim=map_embedding_dim,
             mha_embed_dim=mha_embed_dim,
-            mha_num_heads=mha_num_heads,
-            mha_dropout=mha_dropout,
+            slot_num_heads=slot_num_heads,
+            slot_num_slots=slot_num_slots,
+            slot_top_k=slot_top_k,
+            slot_routed_slots=slot_routed_slots,
+            slot_layers=slot_layers,
+            slot_dropout=slot_dropout,
             actor_hidden_dims=teacher_hidden_dims,
             critic_hidden_dims=critic_hidden_dims,
             activation=activation,
@@ -138,15 +157,12 @@ class StudentAttentionAME2(nn.Module):
         Normal.set_default_validate_args(False)
 
     def _student_encode(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        proprio = obs[self.proprio_obs_group].reshape(obs[self.proprio_obs_group].shape[0], -1)
+        proprio = obs[self.proprio_obs_group]
         points = obs[self.point_obs_group]
         mask = obs[self.point_mask_obs_group].to(torch.bool)
-        state_embedding = self.student_state_mlp(proprio)
-        local_features = self.student_point_mlp(points)
-        refined = self.student_mh_mita(local_features, padding_mask=mask)
-        map_embedding, attention = self.student_terrain_encoder.encode_from_features(
-            refined, mask, state_embedding
-        )
+        state_embedding = self.student_state_encoder(proprio)
+        local_features = self.student_local_encoder(points)
+        map_embedding, attention = self.student_terrain_encoder(local_features, state_embedding, point_mask=mask)
         self._last_map_embedding = map_embedding
         self._last_attention = attention
         return state_embedding, map_embedding, attention
@@ -233,9 +249,8 @@ class StudentAttentionAME2(nn.Module):
                 key[len("student_") :]: value for key, value in state_dict.items() if key.startswith("student_")
             }
             for name, module in (
-                ("state_mlp", self.student_state_mlp),
-                ("point_mlp", self.student_point_mlp),
-                ("mh_mita", self.student_mh_mita),
+                ("state_encoder", self.student_state_encoder),
+                ("local_encoder", self.student_local_encoder),
                 ("terrain_encoder", self.student_terrain_encoder),
                 ("actor", self.student_actor),
                 ("critic", self.student_critic),

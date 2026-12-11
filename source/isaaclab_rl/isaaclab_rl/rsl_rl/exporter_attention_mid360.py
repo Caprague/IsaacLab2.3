@@ -14,21 +14,19 @@ import torch
 
 
 class _TorchStudentAttentionMid360Exporter(torch.nn.Module):
-    """Export the student's (proprio, points, mask) -> action mapping."""
+    """Export the student's (proprio history, points, mask) -> action mapping."""
 
     def __init__(self, policy: torch.nn.Module) -> None:
         super().__init__()
-        self.state_mlp = copy.deepcopy(policy.student_state_mlp)
-        self.point_mlp = copy.deepcopy(policy.student_point_mlp)
-        self.mh_mita = copy.deepcopy(policy.student_mh_mita)
+        self.state_encoder = copy.deepcopy(policy.student_state_encoder)
+        self.local_encoder = copy.deepcopy(policy.student_local_encoder)
         self.terrain_encoder = copy.deepcopy(policy.student_terrain_encoder)
         self.actor = copy.deepcopy(policy.student_actor)
 
     def forward(self, proprio: torch.Tensor, points: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        state_embedding = self.state_mlp(proprio)
-        local_features = self.point_mlp(points)
-        refined = self.mh_mita(local_features, padding_mask=mask)
-        map_embedding, _ = self.terrain_encoder.encode_from_features(refined, mask, state_embedding)
+        state_embedding = self.state_encoder(proprio)
+        local_features = self.local_encoder(points)
+        map_embedding, _ = self.terrain_encoder(local_features, state_embedding, point_mask=mask)
         return self.actor(torch.cat((state_embedding, map_embedding), dim=-1))
 
 

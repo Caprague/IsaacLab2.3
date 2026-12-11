@@ -12,6 +12,9 @@ from .normalization import EmpiricalDiscountedVariationNormalization, EmpiricalN
 from .mha import MHA
 from .mh_mita import MHMiTA
 from .ame2_encoder import AME2Encoder
+from .terrain_local_encoder import TerrainLocalEncoder
+from .lsio_encoder import LSIOEncoder
+from .slot_mita_encoder import SlotMiTAEncoder
 from .scan_cnn_encoder import ScanCNNEncoder
 from .depth_image_encoder import DepthImageEncoder
 from .teacher_encoders import HeightScanEncoder, PrivilegeEncoder
@@ -27,6 +30,9 @@ __all__ = [
     "MHA",
     "MHMiTA",
     "AME2Encoder",
+    "TerrainLocalEncoder",
+    "LSIOEncoder",
+    "SlotMiTAEncoder",
     "ScanCNNEncoder",
     "DepthImageEncoder",
     "HeightScanEncoder",

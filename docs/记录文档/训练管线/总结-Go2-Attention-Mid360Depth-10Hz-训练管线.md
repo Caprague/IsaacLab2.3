@@ -1,8 +1,9 @@
 # 总结：Go2-Attention-Mid360Depth-10Hz 训练管线现状
 
-> **日期**: 2026-12-10
+> **日期**: 2026-12-11（最终形态更新）
 > **范围**: `Go2-Loco-Attention-Walk-Mid360Depth-10Hz` 独立管线的配置、网络架构与训练流程
-> **状态**: v0.1.9 新增管线；Stage1/2/3 为 AME-2 教师 PPO，Stage4 为 Mid360 原始点云学生蒸馏
+> **状态**: v0.1.9 新增管线；Stage1/2/3 为教师 PPO，Stage4 为 Mid360 原始点云学生蒸馏；
+> 地形编码统一采用 Slot Encoder 条件化的 Cross-MiTA（替代早期 AME2Encoder + MH-MiTA 组合）
 
 ---
 
@@ -82,7 +83,7 @@ Stage4 学生观测：
 
 | 组 | 用途 | 维度 |
 |----|------|------|
-| `proprioception_noised` | 带噪本体历史 | `45×6 = 270`，帧主序 |
+| `proprioception_noised` | 带噪本体历史 | `45×20 = 900`，帧主序 `[B,20,45]` |
 | `mid360_points` | Mid360 射线命中点，base 系 xyz | `[B, 5760, 3]` |
 | `mid360_points_mask` | 有效点 mask | `[B, 5760]` |
 
@@ -109,21 +110,57 @@ Stage4 学生 Critic 保持特权 MLP，观测组与教师 Critic 相同。
 文件：`rsl_rl/modules/actor_critic_attention_mid360.py`。
 
 ```text
-本体观测(180) ──► State MLP ──► state_embedding(64)
+本体观测(3帧展平) ──► state_mlp[256,128] ──► state_embedding(64)
 
-mapScans(561) ──► reshape [B,187,3] ──► AME2Encoder
-                                           ├─ point MLP ──► local features [B,187,64]
-                                           ├─ masked max pool ──► global feature [B,64]
-                                           ├─ query = MLP([state_embedding, global]) [B,64]
-                                           └─ single-query MHA(local features) ──► attended [B,64]
+mapScans(561) ──► reshape [B,11,17,3] ──► TerrainLocalEncoder(grid)
+                                              ├─ pos_mlp(3→16) 位置编码
+                                              └─ CNN(1→8→48) 高程分支
+                                              └─ concat → 187×64 terrain tokens
 
-map embedding = fuse([global, attended]) ──► [B,64]
-action = Actor MLP([state_embedding, map_embedding]) ──► [B,12]
-critic = Critic MLP([proprio + mapScansCritic + privileged]) ──► [B,1]
+SlotMiTAEncoder:
+  ├─ Slot Encoder(state_embedding) ──► 16 anchors
+  ├─ 共享专家: softmax(anchor·K)·V ──► 池化 → global(64)
+  ├─ 每 anchor 选 top-32 局部专家
+  ├─ state query 路由到 1 anchor
+  └─ 局部注意力 ──► local(64)
+
+map embedding = fuse([global, local]) ──► [B,64]
+action = actor MLP[512,256,128]([state_embedding, map_embedding]) ──► [B,12]
+critic = critic MLP[512,256,128]([proprio + mapScansCritic + privileged]) ──► [B,1]
 ```
 
-教师 Actor 与 Critic 均观察完整特权信息；Critic 使用纯 MLP，Actor 使用 AME-2
-注意力编码器。教师观测不施加 corruption。
+教师 Actor 与 Critic 均观察完整特权信息；Critic 使用纯 MLP，Actor 使用
+Slot-based Cross-MiTA 地形编码器。教师观测不施加 corruption。
+
+```mermaid
+flowchart TD
+  subgraph TI["教师输入"]
+    A["proprioception (3帧展平) + privileged 特权观测"]
+    C["mapScans 真值高程 17×11×3"]
+    P["proprioception + mapScansCritic + privileged"]
+  end
+  A --> B["state_mlp 256→128"]
+  B --> S["state_embedding 64"]
+  C --> D["TerrainLocalEncoder grid<br/>pos_mlp 3→16 + CNN 1→8→48"]
+  D --> T["terrain tokens 187×64"]
+  subgraph SLOT["SlotMiTAEncoder"]
+    S --> SLC["Slot Encoder → 16 anchors"]
+    T --> KV["K,V 投影"]
+    SLC --> SH["共享专家 softmax(anchor·K)·V"]
+    SLC --> EX["每 slot 选 top-32 局部专家"]
+    S --> QR["state query 路由到 1 slot"]
+    EX --> LAT["局部注意力 → local 64"]
+    SH --> GLB["池化 → global 64"]
+  end
+  GLB --> G["map_embedding 64"]
+  LAT --> G
+  S --> F["concat 128"]
+  G --> F
+  F --> H["actor MLP 512→256→128"]
+  H --> O["action mean 12 + std"]
+  P --> Q["critic MLP 512→256→128"]
+  Q --> R["value V"]
+```
 
 ### 3.2 教师 PPO 参数
 
@@ -144,29 +181,68 @@ critic = Critic MLP([proprio + mapScansCritic + privileged]) ──► [B,1]
 文件：`rsl_rl/modules/student_attention_mid360.py`。
 
 ```text
-proprioception_noised(270) ──► State MLP ──► state_embedding(64)
+proprioception_noised [B,20,45] ──► LSIOEncoder
+                                     ├─ cmd(3, 最近帧)
+                                     ├─ long: Conv1d(42→16,k5) over 20 帧 → 64
+                                     └─ short: 最近 3 帧 → 60
+                                     └─ MLP[256,128] → state_embedding(64)
 
-mid360_points [B,5760,3] + mask
-  ──► point MLP ──► local features [B,5760,64]
-  ──► MHMiTA self-attention ──► refined features [B,5760,64]
-  ──► AME2Encoder(global + single-query cross attention) ──► map embedding [B,64]
+mid360_points [B,5760,3] + mask ──► TerrainLocalEncoder(point: MLP 3→64)
+                                   ──► point tokens [B,5760,64]
 
-student action = Student Actor MLP([state_embedding, map_embedding]) ──► [B,12]
-student critic = Student Critic MLP(特权观测) ──► [B,1]
+SlotMiTAEncoder（与教师同结构）
+  ├─ Slot Encoder(state_embedding) ──► 16 anchors
+  ├─ 共享专家 → global(64)
+  └─ 局部专家 + state query 路由 → local(64)
+
+map embedding = fuse([global, local]) ──► [B,64]
+student action = student actor MLP[512,256,128]([state, map]) ──► [B,12]
+student critic = student critic MLP[512,256,128](特权观测) ──► [B,1]
 ```
 
 学生内部持有冻结的 `ActorCriticAttentionAME2` 教师副本，只用于生成动作目标与
 map embedding 对齐目标。
 
-### 4.2 MH-MiTA
+```mermaid
+flowchart TD
+  subgraph SI["学生输入"]
+    A2["proprioception_noised 20×45<br/>cmd + imu + gravity + joint + action"]
+    C2["mid360_points 5760×3 + mask"]
+    P2["critic 特权观测"]
+  end
+  A2 --> LS["LSIO: cmd(3) + long Conv1d(42→16,k5)→64<br/>+ short 最近3步→60"]
+  LS --> S2["state_embedding 64"]
+  C2 --> D2["TerrainLocalEncoder point: MLP 3→64"]
+  D2 --> T2["point tokens 5760×64"]
+  S2 --> SL2["SlotMiTAEncoder (同教师)"]
+  T2 --> SL2
+  SL2 --> G2["map_embedding 64"]
+  S2 --> F2["concat 128"]
+  G2 --> F2
+  F2 --> H2["student actor MLP 512→256→128"]
+  H2 --> O2["action mean 12 + std"]
+  P2 --> Q2["student critic MLP 512→256→128"]
+  Q2 --> R2["value V"]
+  TCH["冻结教师 ActorCriticAttentionAME2"] --> TA["teacher actions (目标)"]
+  TCH --> TE["teacher map_embedding (目标)"]
+  O2 --> LOSS["PPO + action蒸馏 MSE + embed对齐 MSE"]
+  TA --> LOSS
+  TE --> LOSS
+```
 
-文件：`rsl_rl/networks/mh_mita.py`。
+### 4.2 Slot Encoder 与 Cross-MiTA
 
-- `m=32` 个 landmark query
-- 每个 landmark 选择 `k=32` 个 top-k key-value
-- 每个 query 路由到 `s=1` 个局部专家
-- 共享压缩专家与局部专家拼接后做单次 masked attention
-- 首版配置 `H=8`、`d=64`
+文件：`rsl_rl/networks/slot_mita_encoder.py`、`rsl_rl/networks/lsio_encoder.py`。
+
+- Slot Encoder：可学习 slot basis + 对状态/指令融合嵌入的条件化，生成 `16` 个锚点。
+- 共享专家（全局）：每个锚点对全部地形 token 做 softmax 压缩，池化得到全局特征。
+- 路由专家（局部）：每个锚点选 `top-32` 个地形 KV；单一状态 query 路由到
+  `1` 个锚点，对其局部 KV 做 masked attention 得到局部特征。
+- map embedding = `MLP([global; local])`，采用“显式全局 + 局部”而非统一注意力输出。
+- 首版配置 `num_heads=8`、`token_dim=64`、`num_slots=16`、`top_k=32`。
+
+> `AME2Encoder`（`rsl_rl/networks/ame2_encoder.py`）与 `MHMiTA`
+> （`rsl_rl/networks/mh_mita.py`）已保留但不再被新管线引用。
 
 ### 4.3 蒸馏损失
 
@@ -203,10 +279,10 @@ Stage1（S1 地形，低速前向，教师 PPO）
    │
 Stage2（S2 地形，低速前向，宽域随机化，教师 PPO）
    │
-Stage3（S2 地形，全向运动，教师 PPO，AME-2 编码器）
+Stage3（S2 地形，全向运动，教师 PPO，Cross-MiTA 编码器）
    │ Stage3 teacher checkpoint
    ▼
-Stage4（Mid360 原始点云 + MH-MiTA + AME-2 学生蒸馏）
+Stage4（Mid360 原始点云 + LSIO + Cross-MiTA 学生蒸馏）
    ├─ 加载并冻结 Stage3 教师
    ├─ 学生驱动全部环境
    ├─ PPO + 动作蒸馏 + map embedding 对齐
@@ -252,10 +328,12 @@ Stage4（Mid360 原始点云 + MH-MiTA + AME-2 学生蒸馏）
 
 ## 六、注意力可视化
 
-- 教师 Stage1/2/3：训练与回放均把 AME-2 注意力写回 `base_map_scanner`，
-  以 187 个高程点显示地形关注区域。
-- Stage4 学生：训练与回放均把 AME-2 注意力写回 `head_mid360_scanner`，
-  以 5760 个原始射线点显示关注区域。
+- 教师 Stage1/2/3：训练与回放均把 Cross-MiTA 的局部注意力写回
+  `base_map_scanner`，以 187 个高程点显示地形关注区域。
+- Stage4 学生：训练与回放均把 Cross-MiTA 的局部注意力写回
+  `head_mid360_scanner`，以 5760 个原始射线点显示关注区域。
+- `SlotMiTAEncoder` 返回的注意力为 `[B,H,1,P]`，把局部注意力 scatter 回地形
+  token 轴，兼容既有 `_set_vis_attention` 接口。
 - `RayCasterLidar` 已新增 `_set_vis_attention` 接口；无 attention 时自动回退到
   普通点云显示，不影响既有 LiDAR 可视化。
 

@@ -34,8 +34,16 @@ class RslRlPpoActorCriticAttentionAME2Cfg:
     state_embedding_dim: int = 64
     map_embedding_dim: int = 64
     mha_embed_dim: int = 64
-    mha_num_heads: int = 8
-    mha_dropout: float = 0.05
+    slot_num_heads: int = 8
+    slot_num_slots: int = 16
+    slot_top_k: int = 32
+    slot_routed_slots: int = 1
+    slot_layers: int = 1
+    slot_dropout: float = 0.05
+    terrain_positional_dim: int = 16
+    terrain_cnn_channels: tuple[int, ...] = (8, 48)
+    terrain_kernel_size: int = 5
+    terrain_use_fusion: bool = False
 
 
 @configclass
@@ -61,11 +69,18 @@ class RslRlAttentionDistillationPolicyCfg:
     state_embedding_dim: int = 64
     map_embedding_dim: int = 64
     mha_embed_dim: int = 64
-    mha_num_heads: int = 8
-    mha_dropout: float = 0.05
-    mh_mita_landmarks: int = 32
-    mh_mita_top_k: int = 32
-    mh_mita_routed_experts: int = 1
+    slot_num_heads: int = 8
+    slot_num_slots: int = 16
+    slot_top_k: int = 32
+    slot_routed_slots: int = 1
+    slot_layers: int = 1
+    slot_dropout: float = 0.05
+    history_length: int = 20
+    command_dim: int = 3
+    lsio_conv_channels: int = 16
+    lsio_kernel_size: int = 5
+    lsio_long_dim: int = 64
+    lsio_short_dim: int = 60
     actor_hidden_dims: list[int] = MISSING
     critic_hidden_dims: list[int] = MISSING
     teacher_hidden_dims: list[int] = MISSING

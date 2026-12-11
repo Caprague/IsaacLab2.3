@@ -55,8 +55,16 @@ class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfgAttentionAME2):
         state_embedding_dim=64,
         map_embedding_dim=64,
         mha_embed_dim=64,
-        mha_num_heads=8,
-        mha_dropout=0.05,
+        slot_num_heads=8,
+        slot_num_slots=16,
+        slot_top_k=32,
+        slot_routed_slots=1,
+        slot_layers=1,
+        slot_dropout=0.05,
+        terrain_positional_dim=16,
+        terrain_cnn_channels=(8, 48),
+        terrain_kernel_size=5,
+        terrain_use_fusion=False,
     )
     algorithm = RslRlPpoAlgorithmCfgAttention(
         value_loss_coef=1.0,

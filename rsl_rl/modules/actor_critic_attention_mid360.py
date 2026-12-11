@@ -12,7 +12,7 @@ import torch.nn as nn
 from tensordict import TensorDict
 from torch.distributions import Normal
 
-from rsl_rl.networks import AME2Encoder, EmpiricalNormalization, MLP
+from rsl_rl.networks import EmpiricalNormalization, MLP, SlotMiTAEncoder, TerrainLocalEncoder
 
 
 class ActorCriticAttentionAME2(nn.Module):
@@ -33,8 +33,16 @@ class ActorCriticAttentionAME2(nn.Module):
         state_embedding_dim: int = 64,
         map_embedding_dim: int = 64,
         mha_embed_dim: int = 64,
-        mha_num_heads: int = 8,
-        mha_dropout: float = 0.05,
+        slot_num_heads: int = 8,
+        slot_num_slots: int = 16,
+        slot_top_k: int = 32,
+        slot_routed_slots: int = 1,
+        slot_layers: int = 1,
+        slot_dropout: float = 0.05,
+        terrain_positional_dim: int = 16,
+        terrain_cnn_channels: tuple[int, ...] = (8, 48),
+        terrain_kernel_size: int = 5,
+        terrain_use_fusion: bool = False,
         actor_hidden_dims: list[int] = [512, 256, 128],
         critic_hidden_dims: list[int] = [512, 256, 128],
         activation: str = "elu",
@@ -73,13 +81,27 @@ class ActorCriticAttentionAME2(nn.Module):
             hidden_dims=[256, 128],
             activation=activation,
         )
-        self.terrain_encoder = AME2Encoder(
-            point_dim=scan_channels,
+        self.local_encoder = TerrainLocalEncoder(
+            in_channels=scan_channels,
+            out_dim=mha_embed_dim,
+            grid_h=scan_size_y,
+            grid_w=scan_size_x,
+            positional_dim=terrain_positional_dim,
+            cnn_channels=terrain_cnn_channels,
+            kernel_size=terrain_kernel_size,
+            use_fusion=terrain_use_fusion,
+            activation=activation,
+        )
+        self.terrain_encoder = SlotMiTAEncoder(
+            token_dim=mha_embed_dim,
             state_dim=state_embedding_dim,
-            attention_dim=mha_embed_dim,
             map_dim=map_embedding_dim,
-            num_heads=mha_num_heads,
-            dropout=mha_dropout,
+            num_heads=slot_num_heads,
+            num_slots=slot_num_slots,
+            top_k=slot_top_k,
+            routed_slots=slot_routed_slots,
+            slot_layers=slot_layers,
+            dropout=slot_dropout,
             activation=activation,
         )
         self.actor = MLP(
@@ -129,6 +151,10 @@ class ActorCriticAttentionAME2(nn.Module):
             -1, self.scan_size_y * self.scan_size_x, self.scan_channels
         )
 
+    def get_scan_grid_obs(self, scan_obs: torch.Tensor) -> torch.Tensor:
+        """Reshape a flattened scan ``[B, Y * X * C]`` into grid ``[B, Y, X, C]``."""
+        return scan_obs.reshape(-1, self.scan_size_y, self.scan_size_x, self.scan_channels)
+
     def get_critic_obs(self, obs: TensorDict) -> torch.Tensor:
         return torch.cat([obs[group] for group in self.obs_groups["critic"]], dim=-1)
 
@@ -136,8 +162,15 @@ class ActorCriticAttentionAME2(nn.Module):
         basic_obs = self.basic_obs_normalizer(self.get_basic_obs(obs))
         scan_obs = self.scan_obs_normalizer(obs[self.map_obs_group])
         state_embedding = self.state_mlp(basic_obs)
-        points = self.get_scan_obs(obs)
-        map_embedding, attention = self.terrain_encoder(points, state_embedding)
+        scan_grid = self.get_scan_grid_obs(scan_obs)
+        local_features = self.local_encoder(scan_grid)
+        batch_size = scan_grid.shape[0]
+        valid = torch.ones(
+            (batch_size, self.scan_size_y * self.scan_size_x),
+            dtype=torch.bool,
+            device=scan_grid.device,
+        )
+        map_embedding, attention = self.terrain_encoder(local_features, state_embedding, point_mask=valid)
         self._last_map_embedding = map_embedding
         self._last_attention = attention
         return state_embedding, map_embedding
