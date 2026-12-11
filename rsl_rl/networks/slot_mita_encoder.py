@@ -178,17 +178,21 @@ class SlotMiTAEncoder(nn.Module):
         keys = self.key_proj(tokens).reshape(batch_size, num_tokens, self.num_heads, self.head_dim).transpose(1, 2)
         values = self.value_proj(tokens).reshape(batch_size, num_tokens, self.num_heads, self.head_dim).transpose(1, 2)
 
-        # Shared (global) experts: each slot attends to all valid terrain tokens.
-        shared_scores = torch.einsum("bhmd,bhpd->bhmp", anchors, keys) * self.scale
-        shared_weights = _masked_softmax(
-            shared_scores,
-            valid[:, None, None, :].expand(-1, self.num_heads, self.num_slots, -1),
-            dim=-1,
+        # Shared (global) experts: memory-efficient attention via SDPA.  The dense
+        # [B, H, m, P] attention-weight matrix is never materialized in fp32.
+        valid_mask = valid[:, None, None, :]  # [B, 1, 1, P], broadcasts over heads/slots
+        landmark_values = torch.nn.functional.scaled_dot_product_attention(
+            anchors,
+            keys,
+            values,
+            attn_mask=valid_mask,
+            dropout_p=0.0,
         )
-        landmark_values = torch.einsum("bhmp,bhpd->bhmd", shared_weights, values)
 
         # Local routed experts: each slot selects its own top-k terrain tokens.
+        shared_scores = torch.einsum("bhmd,bhpd->bhmp", anchors, keys) * self.scale
         expert_indices = shared_scores.topk(self.top_k, dim=-1, largest=True, sorted=False).indices
+        del shared_scores
         expert_keys = _gather_tokens(keys, expert_indices)
         expert_values = _gather_tokens(values, expert_indices)
         expert_valid = _gather_tokens(
