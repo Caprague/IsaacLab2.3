@@ -14,19 +14,37 @@ import torch
 
 
 class _TorchStudentAttentionMid360Exporter(torch.nn.Module):
-    """Export the student's (proprio history, points, mask) -> action mapping."""
+    """Export the student's (proprio history, depth image) -> action mapping."""
 
-    def __init__(self, policy: torch.nn.Module) -> None:
+    def __init__(self, policy: torch.nn.Module, conf_floor: float) -> None:
         super().__init__()
         self.state_encoder = copy.deepcopy(policy.student_state_encoder)
+        self.completion = copy.deepcopy(policy.student_completion)
         self.local_encoder = copy.deepcopy(policy.student_local_encoder)
         self.terrain_encoder = copy.deepcopy(policy.student_terrain_encoder)
         self.actor = copy.deepcopy(policy.student_actor)
+        self.conf_floor = conf_floor
 
-    def forward(self, proprio: torch.Tensor, points: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        x2 = torch.linspace(-1.6, 1.6, policy.scan_size_x)
+        y2 = torch.linspace(-1.0, 1.0, policy.scan_size_y)
+        grid_y2, grid_x2 = torch.meshgrid(y2, x2, indexing="ij")
+        self.register_buffer("grid_x2", grid_x2)
+        self.register_buffer("grid_y2", grid_y2)
+
+    def forward(self, proprio: torch.Tensor, depth_image: torch.Tensor) -> torch.Tensor:
         state_embedding = self.state_encoder(proprio)
-        local_features = self.local_encoder(points)
-        map_embedding, _ = self.terrain_encoder(local_features, state_embedding, point_mask=mask)
+        depth = depth_image.permute(0, 3, 1, 2).contiguous()
+        elevation, confidence, _ = self.completion(depth)
+
+        batch_size = elevation.shape[0]
+        x = self.grid_x2.unsqueeze(0).unsqueeze(-1).expand(batch_size, -1, -1, -1)
+        y = self.grid_y2.unsqueeze(0).unsqueeze(-1).expand(batch_size, -1, -1, -1)
+        grid = torch.cat((x, y, elevation.unsqueeze(-1)), dim=-1)
+
+        local_features = self.local_encoder(grid)
+        local_features = local_features * confidence.reshape(batch_size, -1, 1)
+        valid = (confidence > self.conf_floor).reshape(batch_size, -1)
+        map_embedding, _ = self.terrain_encoder(local_features, state_embedding, point_mask=valid)
         return self.actor(torch.cat((state_embedding, map_embedding), dim=-1))
 
 
@@ -38,8 +56,7 @@ def export_policy_as_attention_mid360(
     """Export the student policy to a TorchScript file."""
     os.makedirs(path, exist_ok=True)
     output_path = os.path.join(path, filename)
-    exporter = _TorchStudentAttentionMid360Exporter(policy).to("cpu")
+    exporter = _TorchStudentAttentionMid360Exporter(policy, policy.completion_conf_floor).to("cpu")
     scripted = torch.jit.script(exporter)
     scripted.save(output_path)
     return output_path
-

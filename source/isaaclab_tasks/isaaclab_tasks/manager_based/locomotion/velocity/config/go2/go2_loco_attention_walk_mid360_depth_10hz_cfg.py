@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import math
 
+import torch
+
 from isaaclab.assets import ArticulationCfg
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
@@ -43,6 +45,47 @@ def _mid360_ray_points_mask(env, sensor_cfg: SceneEntityCfg):
     """Return the valid mask for Mid360 ray hits."""
     sensor = env.scene.sensors[sensor_cfg.name]
     return sensor.data.ray_hits_mask
+
+
+def _mid360_depth_image_4ch(env, sensor_cfg: SceneEntityCfg):
+    """Return the Mid360 hits as a structured 4-channel depth image.
+
+    Channels are ``(x, y, z, valid)`` in the robot base frame, with x/y/z
+    normalized by the scanner's ``max_distance`` and valid being the per-ray
+    hit mask.  The output layout is ``[B, 32, 180, 4]`` (elevation x azimuth).
+    """
+    sensor = env.scene.sensors[sensor_cfg.name]
+    points_b = sensor.data.ray_hits_b
+    mask = sensor.data.ray_hits_mask
+    num_envs = env.num_envs
+    width = sensor.cfg.pattern_cfg.width
+    height = sensor.cfg.pattern_cfg.height
+
+    # The Mid360GridPatternCfg flattens rays azimuth-major (azimuth outer loop,
+    # elevation inner loop).  Rebuild [B, width, height, ...] and transpose.
+    pts = points_b.view(num_envs, width, height, 3).transpose(1, 2)
+    valid = mask.view(num_envs, width, height).transpose(1, 2).unsqueeze(-1)
+    scale = sensor.cfg.max_distance
+    pts = (pts / scale).clamp(-1.0, 1.0)
+    return torch.cat((pts, valid.float()), dim=-1)
+
+
+def _mid360_body_mask_label(env, sensor_cfg: SceneEntityCfg):
+    """Return a per-pixel self-occlusion label ``[B, 32, 180]``.
+
+    The label is derived from the ray-caster's per-ray mesh id: mesh id 0 is
+    the terrain (first entry of ``mesh_prim_paths``) and all other ids are the
+    robot's own links.  Values are 1 for self-body hits and 0 otherwise.
+    """
+    sensor = env.scene.sensors[sensor_cfg.name]
+    mesh_ids = sensor.data.ray_mesh_ids
+    mask = sensor.data.ray_hits_mask
+    num_envs = env.num_envs
+    width = sensor.cfg.pattern_cfg.width
+    height = sensor.cfg.pattern_cfg.height
+
+    body = (mesh_ids != 0) & mask
+    return body.view(num_envs, width, height).transpose(1, 2).float()
 
 
 @configclass
@@ -123,9 +166,35 @@ class Mid360ObservationsCfg(_OldObservationsCfg):
             self.concatenate_terms = True
             self.history_length = 0
 
+    @configclass
+    class Mid360DepthImage(ObsGroup):
+        depth = ObsTerm(
+            func=_mid360_depth_image_4ch,
+            params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")},
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+            self.history_length = 0
+
+    @configclass
+    class Mid360BodyLabel(ObsGroup):
+        body = ObsTerm(
+            func=_mid360_body_mask_label,
+            params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")},
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+            self.history_length = 0
+
     proprioception_noised: ProprioceptionNoised | None = None
     mid360_points: Mid360Points | None = None
     mid360_points_mask: Mid360PointsMask | None = None
+    mid360_depth_image: Mid360DepthImage | None = None
+    mid360_body_label: Mid360BodyLabel | None = None
 
 
 @configclass
@@ -398,8 +467,10 @@ class Go2AttentionMid360EnvCfg(_OldGo2LocomotionSkillEnvCfg):
         self._apply_omni_commands()
         self._apply_stage23_events(enable_push_jump=False)
         self.observations.proprioception_noised = Mid360ObservationsCfg.ProprioceptionNoised()
-        self.observations.mid360_points = Mid360ObservationsCfg.Mid360Points()
-        self.observations.mid360_points_mask = Mid360ObservationsCfg.Mid360PointsMask()
+        self.observations.mid360_points = None
+        self.observations.mid360_points_mask = None
+        self.observations.mid360_depth_image = Mid360ObservationsCfg.Mid360DepthImage()
+        self.observations.mid360_body_label = Mid360ObservationsCfg.Mid360BodyLabel()
         self.scene.head_mid360_scanner = RayCasterLidarCfg(
             prim_path="{ENV_REGEX_NS}/Robot/base",
             offset=RayCasterLidarCfg.OffsetCfg(pos=(0.3002, 0.0, -0.0816), rot=(0.0, 0.99134, 0.0, 0.13132)),
@@ -418,7 +489,25 @@ class Go2AttentionMid360EnvCfg(_OldGo2LocomotionSkillEnvCfg):
             visualizer_cfg=RAY_CASTER_ATTENTION_MARKER_CFG.replace(prim_path="/Visuals/RayCasterLidarAttention"),
             pattern_cfg=patterns.Mid360GridPatternCfg(),
             dynamic_pattern=False,
-            mesh_prim_paths=["/World/ground"],
+            update_mesh_ids=True,
+            mesh_prim_paths=[
+                "/World/ground",
+                RayCasterLidarCfg.RaycastTargetCfg(
+                    prim_expr="{ENV_REGEX_NS}/Robot/.*_thigh",
+                    track_mesh_transforms=True,
+                    merge_prim_meshes=True,
+                ),
+                RayCasterLidarCfg.RaycastTargetCfg(
+                    prim_expr="{ENV_REGEX_NS}/Robot/.*_calf",
+                    track_mesh_transforms=True,
+                    merge_prim_meshes=True,
+                ),
+                RayCasterLidarCfg.RaycastTargetCfg(
+                    prim_expr="{ENV_REGEX_NS}/Robot/.*_foot",
+                    track_mesh_transforms=True,
+                    merge_prim_meshes=True,
+                ),
+            ],
             data_collection=False,
             data_save_path=None,
         )

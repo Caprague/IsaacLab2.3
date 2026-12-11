@@ -35,7 +35,7 @@ class ActorCriticAttentionAME2(nn.Module):
         mha_embed_dim: int = 64,
         slot_num_heads: int = 8,
         slot_num_slots: int = 16,
-        slot_top_k: int = 32,
+        slot_top_k: int = 8,
         slot_routed_slots: int = 1,
         slot_layers: int = 1,
         slot_dropout: float = 0.05,

@@ -110,15 +110,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfgAttention):
                 attention = attention.squeeze(-2)
                 if attention.ndim >= 3:
                     attention = attention.max(dim=1)[0]
-                if "head_mid360_scanner" in env.unwrapped.scene._sensors:
-                    sensor_name = "head_mid360_scanner"
-                else:
-                    sensor_name = "base_map_scanner"
-                sensor = env.unwrapped.scene._sensors[sensor_name]
-                if hasattr(sensor, "_set_vis_attention"):
+                # Map attention now indexes the 17 x 11 teacher elevation grid.
+                sensor = env.unwrapped.scene._sensors.get("base_map_scanner")
+                if sensor is not None and hasattr(sensor, "_set_vis_attention"):
                     values = attention.clamp(min=0.0)
                     row_max = values.max(dim=1, keepdim=True)[0].clamp_min(1.0)
                     sensor._set_vis_attention(torch.round((values / row_max) * 100).long().flatten())
+            # Visualize the completion network's self-occlusion mask on the LiDAR.
+            if agent_cfg.class_name == "AttentionDistillationRunner":
+                body_mask = runner.body_mask_weights
+                lidar = env.unwrapped.scene._sensors.get("head_mid360_scanner")
+                if lidar is not None and hasattr(lidar, "_set_vis_attention") and body_mask.numel() > 1:
+                    lidar._set_vis_attention((body_mask.clamp(min=0.0) * 100).long())
             obs, _, _, _ = env.step(actions)
         if args_cli.video:
             timestep += 1

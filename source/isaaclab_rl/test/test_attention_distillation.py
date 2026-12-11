@@ -3,6 +3,8 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+from __future__ import annotations
+
 import torch
 from tensordict import TensorDict
 
@@ -10,12 +12,12 @@ from rsl_rl.algorithms import AttentionDistillation
 from rsl_rl.modules import StudentAttentionAME2
 
 
-def _make_observation(num_envs: int = 2):
-    obs = TensorDict(
+def _make_observation(num_envs: int = 2) -> TensorDict:
+    return TensorDict(
         {
-            "proprioception_noised": torch.randn(num_envs, 6, 15),
-            "mid360_points": torch.randn(num_envs, 32, 3),
-            "mid360_points_mask": torch.ones(num_envs, 32, dtype=torch.bool),
+            "proprioception_noised": torch.randn(num_envs, 20, 42),
+            "mid360_depth_image": torch.randn(num_envs, 32, 180, 4),
+            "mid360_body_label": torch.rand(num_envs, 32, 180).round(),
             "proprioception": torch.randn(num_envs, 45),
             "privileged": torch.randn(num_envs, 30),
             "mapScans": torch.randn(num_envs, 17 * 11 * 3),
@@ -23,32 +25,35 @@ def _make_observation(num_envs: int = 2):
         },
         batch_size=[num_envs],
     )
-    return obs
 
 
-def test_student_attention_forward_and_teacher_load():
-    torch.manual_seed(0)
-    obs = _make_observation()
+def _make_policy(obs: TensorDict) -> StudentAttentionAME2:
     obs_groups = {
-        "policy": ["proprioception_noised", "mid360_points", "mid360_points_mask"],
+        "policy": ["proprioception_noised", "mid360_depth_image"],
         "critic": ["proprioception", "mapScansCritic", "privileged"],
         "teacher_basic": ["proprioception", "privileged"],
         "teacher_scan": ["mapScans"],
     }
-    policy = StudentAttentionAME2(
+    return StudentAttentionAME2(
         obs,
         obs_groups,
         num_actions=12,
         state_embedding_dim=32,
         map_embedding_dim=32,
-        mha_embed_dim=32,
-        mha_num_heads=4,
-        mh_mita_landmarks=8,
-        mh_mita_top_k=8,
+        mha_embed_dim=64,
+        slot_num_heads=4,
+        slot_num_slots=4,
+        slot_top_k=8,
         actor_hidden_dims=[32],
         critic_hidden_dims=[32],
         teacher_hidden_dims=[32],
     )
+
+
+def test_student_attention_forward_and_teacher_load() -> None:
+    torch.manual_seed(0)
+    obs = _make_observation()
+    policy = _make_policy(obs)
 
     action = policy.act(obs)
     value = policy.evaluate(obs)
@@ -60,6 +65,7 @@ def test_student_attention_forward_and_teacher_load():
     assert teacher_action.shape == (2, 12)
     assert student_embedding.shape == (2, 32)
     assert teacher_embedding.shape == (2, 32)
+    assert policy.body_mask.shape == (2, 32 * 180)
     assert not policy.loaded_teacher
 
     resumed = policy.load_state_dict(policy.teacher.state_dict())
@@ -67,29 +73,10 @@ def test_student_attention_forward_and_teacher_load():
     assert policy.loaded_teacher
 
 
-def test_attention_distillation_update():
+def test_attention_distillation_update() -> None:
     torch.manual_seed(1)
     obs = _make_observation()
-    obs_groups = {
-        "policy": ["proprioception_noised", "mid360_points", "mid360_points_mask"],
-        "critic": ["proprioception", "mapScansCritic", "privileged"],
-        "teacher_basic": ["proprioception", "privileged"],
-        "teacher_scan": ["mapScans"],
-    }
-    policy = StudentAttentionAME2(
-        obs,
-        obs_groups,
-        num_actions=12,
-        state_embedding_dim=32,
-        map_embedding_dim=32,
-        mha_embed_dim=32,
-        mha_num_heads=4,
-        mh_mita_landmarks=8,
-        mh_mita_top_k=8,
-        actor_hidden_dims=[32],
-        critic_hidden_dims=[32],
-        teacher_hidden_dims=[32],
-    )
+    policy = _make_policy(obs)
     policy.load_state_dict(policy.teacher.state_dict())
     algorithm = AttentionDistillation(
         policy,
@@ -122,5 +109,30 @@ def test_attention_distillation_update():
     loss_dict = algorithm.update()
     assert "action_distillation" in loss_dict
     assert "embedding_alignment" in loss_dict
+    assert "completion_grid" in loss_dict
+    assert "completion_body" in loss_dict
+    assert "completion_conf" in loss_dict
     assert all(torch.isfinite(torch.tensor(value)) for value in loss_dict.values())
 
+
+def test_optimizer_scope_and_teacher_restore() -> None:
+    torch.manual_seed(2)
+    obs = _make_observation()
+    policy = _make_policy(obs)
+    algorithm = AttentionDistillation(policy, learning_rate=1e-3, device="cpu")
+
+    optimizer_ids = {id(parameter) for group in algorithm.optimizer.param_groups for parameter in group["params"]}
+    names_in_optimizer = [name for name, parameter in policy.named_parameters() if id(parameter) in optimizer_ids]
+    assert any(name.startswith("student_completion.") for name in names_in_optimizer)
+    assert not any(name.startswith("teacher.") for name in names_in_optimizer)
+
+    # A student-style checkpoint contains both student_* and teacher.* keys.  Loading
+    # it must restore the frozen teacher as well as the student modules.
+    state = {key: value.clone() for key, value in policy.state_dict().items()}
+    teacher_before = sum(parameter.sum() for parameter in policy.teacher.parameters())
+    with torch.no_grad():
+        for parameter in policy.teacher.parameters():
+            parameter.add_(1.0)
+    assert policy.load_state_dict(state) is True
+    teacher_after = sum(parameter.sum() for parameter in policy.teacher.parameters())
+    assert torch.allclose(teacher_after, teacher_before)

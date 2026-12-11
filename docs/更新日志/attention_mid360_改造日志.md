@@ -135,3 +135,79 @@
 
 ### 兼容性提示
 - 教师/学生 checkpoint 与本轮前均不兼容，stage1~3 需重新训练；stage4 无既有 checkpoint。
+
+---
+
+## 2026-12-11 第四轮改造：Stage4 学生改为 Mid360 深度图 → 2.5D 高程补全
+
+- 执行前 git HEAD: `3bf5c61b5cc45d7bfa0fbdb70ac2957583c33b6c`（分支 `v0.1.9`，工作区干净）。
+- 回滚命令：`git reset --hard 3bf5c61b`（如仅撤销本轮未提交改动：`git checkout -- .`）。
+
+### 变更目标
+1. 学生 Stage4 输入由 5760 无序点云改为结构化深度图 `[B,32,180,4]`（x,y,z,valid）。
+2. 新增 `Mid360ElevationCompletion`，从带自遮挡的深度图直接回归教师同格式
+   `17×11` 机器人中心高程网格 + 置信度 + 自遮挡 mask。
+3. 学生局部编码器切换为与教师一致的 `TerrainLocalEncoder(grid)`；下游
+   `SlotMiTAEncoder` 不变。
+4. Stage4 蒸馏加入两段课程：前期用教师网格 + 补全监督损失，后期切换为预测网格。
+5. 自遮挡 mask 头仅在 Play 时可视化。
+6. `head_mid360_scanner` 增加机器人腿连杆 mesh 并开启 `update_mesh_ids=True`，
+   使深度图包含身体自遮挡点并对齐真实部署环境。
+
+### 文件清单
+- 新增 `rsl_rl/networks/mid360_elevation_completion.py`
+- 修改 `rsl_rl/networks/__init__.py`（导出 Mid360ElevationCompletion）
+- 重写 `rsl_rl/modules/student_attention_mid360.py`（深度图 → 补全 → grid 编码）
+- 修改 `rsl_rl/algorithms/attention_distillation.py`（补全监督损失 + 网格源切换）
+- 修改 `rsl_rl/runners/attention_distillation_runner.py`（切换状态保存/恢复、身体 mask 暴露）
+- 修改 `source/isaaclab_rl/isaaclab_rl/rsl_rl/exporter_attention_mid360.py`（新导出图）
+- 修改 `source/isaaclab_rl/isaaclab_rl/rsl_rl/rl_cfg_attention_mid360.py`（新增补全/切换参数）
+- 修改 `source/isaaclab_tasks/.../go2_loco_attention_walk_mid360_depth_10hz_cfg.py`
+  （深度图/身体标签观测组、自遮挡 mesh、update_mesh_ids）
+- 修改 `source/isaaclab_tasks/.../agents/rsl_rl_distillation_cfg_attention_walk_mid360_depth_10hz.py`
+  （obs_groups 与 policy/algorithm 参数）
+- 修改 `scripts/reinforcement_learning/rsl_rl/play_attention_mid360.py`（注意力画到
+  base_map_scanner、自遮挡 mask 画到 head_mid360_scanner）
+- 修改 `source/isaaclab/isaaclab/sensors/ray_caster/ray_caster_lidar.py`
+  （update_mesh_ids=True 时补分配 ray_mesh_ids 缓冲，修复 LiDAR 数据容器缺失该字段的问题）
+- 新增/更新测试：`test_mid360_elevation_completion.py`、`test_attention_distillation.py`、
+  `test_attention_mid360_pipeline.py`、`smoke_attention_mid360_stage4_env.py`
+- 更新 `docs/记录文档/训练管线/总结-Go2-Attention-Mid360Depth-10Hz-训练管线.md`
+
+### 关键实现说明
+- 深度图按 `Mid360GridPatternCfg` 的 azimuth-major 展平顺序重组：`view(B,180,32,·).transpose(1,2)`。
+- 补全网络的 z 目标与教师 `mapScans` 使用同一归一化空间（scale=2.0 后，z∈[-3,3]），
+  固定 x/y 坐标为 `linspace(-1.6,1.6,17)`、`linspace(-1.0,1.0,11)`。
+- 网格源切换：算法维护补全误差 EMA，warmup 后 EMA 连续低于阈值 `min_hold_iters`
+  次才把 `policy.use_teacher_grid` 置 False；该状态随 checkpoint 保存/恢复。
+- 自遮挡标签来自 `ray_mesh_ids`：mesh id 0 为地面，其余为机器人连杆，无需第二个 raycast。
+
+### 验证命令与结果
+- `_isaac_sim/python.sh -m py_compile`：全部改动文件通过。
+- 纯 PyTorch：`Mid360ElevationCompletion` 形状/梯度、学生前向（教师网格与预测网格两路径）、
+  蒸馏 update（含补全损失）通过。
+- Isaac Sim headless：`smoke_attention_mid360_stage4_env.py --num_envs 2 --headless`
+  成功构建 Stage4 环境，`mid360_depth_image=(2,32,180,4)`、`mid360_body_label=(2,32,180)`、
+  `proprioception_noised=(2,20,45)` 均正确。
+
+### 兼容性提示
+- 教师（stage1~3）checkpoint 不受本轮影响；stage4 无既有 checkpoint。
+- 学生导出图与旧版不兼容，需重新 `play` 导出 JIT。
+- 对 `ray_caster_lidar.py` 的改动是纯增量（仅 `update_mesh_ids=True` 时生效），
+  默认管线行为不变。
+
+### 第四轮补充（同一次改造内）
+- `TerrainLocalEncoder` 收敛为 grid-only：删除不再被引用的无序点云 point 分支
+  （`point_hidden_dims`/`point_mlp`），教师与学生均只使用 grid 模式。
+- 补全网络 confidence 头补充监督：以 `|z_pred - z_teacher| < margin` 构造 inlier
+  二值标签做 BCE，解决此前 confidence 无 loss、切换后 token gate 近似随机的问题。
+  新增算法参数 `completion_conf_weight=0.5`、`completion_conf_error_margin=0.1`。
+- confidence 由硬阈值 `>0.5` 改为软门控：地形 token 乘以连续置信度做值缩放，
+  仅对 `< completion_conf_floor`（默认 0.05）保留硬掩码；教师侧与 SlotMiTAEncoder
+  架构不变，只改学生前向与 JIT 导出。
+- 为使 JIT 导出可用，修复 `lsio_encoder/slot_mita_encoder/terrain_local_encoder/
+  mid360_elevation_completion` 中 TorchScript 不支持的写法（错误信息 `tuple(shape)`、
+  `torch.finfo`），均为行为中性改动。学生 JIT 导出已验证成功。
+- 路由专家 `top_k` 由 32 降为 8：187 个地形 token 下，8 slot × 8 = 64 < 187，
+  恢复 MiTA 的稀疏压缩/路由区分度，并减少 gather 计算与显存；教师与学生同步修改，
+  对应模块默认值与 cfg 默认值一并更新。

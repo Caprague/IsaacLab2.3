@@ -40,13 +40,6 @@ def test_grid_mode_with_fusion():
     assert tokens.shape == (2, 11 * 17, 96)
 
 
-def test_point_mode_shapes():
-    torch.manual_seed(2)
-    encoder = TerrainLocalEncoder(in_channels=3, out_dim=64, point_hidden_dims=(64,))
-    tokens = encoder(torch.randn(2, 100, 3))
-    assert tokens.shape == (2, 100, 64)
-
-
 def test_fusion_off_requires_matching_out_dim():
     with pytest.raises(ValueError):
         TerrainLocalEncoder(

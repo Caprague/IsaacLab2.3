@@ -95,9 +95,7 @@ class LSIOEncoder(nn.Module):
             State embedding of shape ``[B, output_dim]``.
         """
         if proprio.ndim != 3 or proprio.shape[1] != self.history_length or proprio.shape[2] != self.proprio_dim:
-            raise ValueError(
-                f"proprio must have shape [B, {self.history_length}, {self.proprio_dim}], got {tuple(proprio.shape)}"
-            )
+            raise ValueError("proprio must have shape [B, history_length, proprio_dim]")
 
         commands = proprio[:, -1, : self.command_dim]
         history = proprio[:, :, self.command_dim :]

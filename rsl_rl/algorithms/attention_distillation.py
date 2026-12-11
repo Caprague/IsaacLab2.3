@@ -37,6 +37,16 @@ class AttentionDistillation:
         embed_distill_weight: float = 1.0,
         loss_type: str = "mse",
         optimizer: str = "adam",
+        completion_grid_weight: float = 1.0,
+        completion_body_weight: float = 0.1,
+        completion_conf_weight: float = 0.5,
+        completion_conf_error_margin: float = 0.1,
+        completion_switch_warmup_iters: int = 500,
+        completion_switch_threshold: float = 0.05,
+        completion_switch_ema_decay: float = 0.99,
+        completion_switch_min_hold_iters: int = 100,
+        teacher_scan_group: str = "mapScans",
+        body_label_group: str = "mid360_body_label",
         device: str = "cpu",
         **kwargs,
     ) -> None:
@@ -59,6 +69,20 @@ class AttentionDistillation:
         self.desired_kl = desired_kl
         self.action_distill_weight = action_distill_weight
         self.embed_distill_weight = embed_distill_weight
+        self.completion_grid_weight = completion_grid_weight
+        self.completion_body_weight = completion_body_weight
+        self.completion_conf_weight = completion_conf_weight
+        self.completion_conf_error_margin = completion_conf_error_margin
+        self.completion_switch_warmup_iters = completion_switch_warmup_iters
+        self.completion_switch_threshold = completion_switch_threshold
+        self.completion_switch_ema_decay = completion_switch_ema_decay
+        self.completion_switch_min_hold_iters = completion_switch_min_hold_iters
+        self.teacher_scan_group = teacher_scan_group
+        self.body_label_group = body_label_group
+
+        self.update_count = 0
+        self.completion_ema: float | None = None
+        self.hold_counter = 0
 
         loss_fns = {"mse": nn.functional.mse_loss, "huber": nn.functional.huber_loss}
         if loss_type not in loss_fns:
@@ -134,9 +158,15 @@ class AttentionDistillation:
             "entropy": 0.0,
             "action_distillation": 0.0,
             "embedding_alignment": 0.0,
+            "completion_grid": 0.0,
+            "completion_body": 0.0,
+            "completion_conf": 0.0,
+            "completion_grid_error": 0.0,
         }
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         updates = 0
+        grid_error_sum = 0.0
+        grid_error_count = 0
 
         for (
             obs_batch,
@@ -198,12 +228,42 @@ class AttentionDistillation:
             teacher_embedding = self.policy.get_teacher_map_embedding(obs_batch).detach()
             embedding_loss = self.loss_fn(student_embedding, teacher_embedding)
 
+            completion_grid_loss = torch.zeros((), device=self.device)
+            completion_body_loss = torch.zeros((), device=self.device)
+            completion_conf_loss = torch.zeros((), device=self.device)
+            if self.policy.use_teacher_grid:
+                teacher_grid = self.policy.last_teacher_grid
+                target_z = teacher_grid[..., 2]
+                valid = (target_z > -2.999) & (target_z < 2.999)
+                pred_z = self.policy.last_predicted_elevation
+                if valid.any():
+                    completion_grid_loss = torch.nn.functional.l1_loss(
+                        pred_z[valid], target_z[valid], reduction="mean"
+                    )
+                    grid_error_sum += completion_grid_loss.detach().item()
+                    grid_error_count += 1
+                    conf_pred = self.policy.last_predicted_confidence
+                    conf_target = ((pred_z.detach() - target_z).abs() < self.completion_conf_error_margin).float()
+                    completion_conf_loss = torch.nn.functional.binary_cross_entropy(
+                        conf_pred[valid].clamp(1.0e-6, 1.0 - 1.0e-6), conf_target[valid]
+                    )
+
+                if self.body_label_group in obs_batch:
+                    body_label = obs_batch[self.body_label_group].float()
+                    body_pred = self.policy.body_mask_image
+                    completion_body_loss = torch.nn.functional.binary_cross_entropy(
+                        body_pred.clamp(1.0e-6, 1.0 - 1.0e-6), body_label
+                    )
+
             loss = (
                 surrogate_loss
                 + self.value_loss_coef * value_loss
                 - self.entropy_coef * entropy_batch.mean()
                 + self.action_distill_weight * action_distill_loss
                 + self.embed_distill_weight * embedding_loss
+                + self.completion_grid_weight * completion_grid_loss
+                + self.completion_body_weight * completion_body_loss
+                + self.completion_conf_weight * completion_conf_loss
             )
 
             self.optimizer.zero_grad()
@@ -216,12 +276,44 @@ class AttentionDistillation:
             means["entropy"] += entropy_batch.mean().item()
             means["action_distillation"] += action_distill_loss.item()
             means["embedding_alignment"] += embedding_loss.item()
+            means["completion_grid"] += completion_grid_loss.item()
+            means["completion_body"] += completion_body_loss.item()
+            means["completion_conf"] += completion_conf_loss.item()
             updates += 1
 
         for key in means:
             means[key] /= updates
+        update_error = grid_error_sum / grid_error_count if grid_error_count > 0 else None
+        means["completion_grid_error"] = update_error if update_error is not None else 0.0
+
+        self._maybe_switch_grid_source(update_error)
         self.storage.clear()
         return means
+
+    def _maybe_switch_grid_source(self, error: float | None) -> None:
+        """Flip from teacher grid to predicted grid once completion is reliable."""
+        self.update_count += 1
+        if not getattr(self.policy, "use_teacher_grid", False):
+            return
+
+        if error is not None:
+            if self.completion_ema is None:
+                self.completion_ema = error
+            else:
+                self.completion_ema = (
+                    self.completion_switch_ema_decay * self.completion_ema
+                    + (1.0 - self.completion_switch_ema_decay) * error
+                )
+
+        if self.completion_ema is None or self.update_count < self.completion_switch_warmup_iters:
+            return
+
+        if self.completion_ema < self.completion_switch_threshold:
+            self.hold_counter += 1
+        else:
+            self.hold_counter = 0
+        if self.hold_counter >= self.completion_switch_min_hold_iters:
+            self.policy.use_teacher_grid = False
 
     def broadcast_parameters(self) -> None:
         torch.distributed.broadcast_object_list([self.policy.state_dict()], src=0)

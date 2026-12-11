@@ -35,11 +35,11 @@ def _masked_softmax(scores: torch.Tensor, valid: torch.Tensor, dim: int = -1) ->
     """Softmax over ``dim`` that returns zero where no key is valid."""
     has_valid = valid.any(dim=dim, keepdim=True)
     safe_valid = valid & has_valid
-    masked_scores = scores.masked_fill(~safe_valid, torch.finfo(scores.dtype).min)
+    masked_scores = scores.masked_fill(~safe_valid, -1e9)
     weights = torch.softmax(masked_scores, dim=dim)
     weights = weights * valid.to(weights.dtype)
     denominator = weights.sum(dim=dim, keepdim=True)
-    return weights / denominator.clamp_min(torch.finfo(weights.dtype).tiny)
+    return weights / denominator.clamp_min(1e-12)
 
 
 def _gather_tokens(source: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
@@ -74,7 +74,7 @@ class SlotMiTAEncoder(nn.Module):
         map_dim: int = 64,
         num_heads: int = 8,
         num_slots: int = 16,
-        top_k: int = 32,
+        top_k: int = 8,
         routed_slots: int = 1,
         slot_layers: int = 1,
         dropout: float = 0.05,
@@ -159,7 +159,7 @@ class SlotMiTAEncoder(nn.Module):
             ``(map_embedding [B, map_dim], attention [B, H, 1, P])``.
         """
         if tokens.ndim != 3 or tokens.size(-1) != self.token_dim:
-            raise ValueError(f"tokens must have shape [B, P, {self.token_dim}], got {tuple(tokens.shape)}")
+            raise ValueError("tokens must have shape [B, P, token_dim]")
         if state_embedding.ndim != 2 or state_embedding.size(-1) != self.state_dim:
             raise ValueError(f"state_embedding must have shape [B, {self.state_dim}]")
 

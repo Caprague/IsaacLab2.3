@@ -2,7 +2,9 @@
 
 > **日期**: 2026-12-11（最终形态更新）
 > **范围**: `Go2-Loco-Attention-Walk-Mid360Depth-10Hz` 独立管线的配置、网络架构与训练流程
-> **状态**: v0.1.9 新增管线；Stage1/2/3 为教师 PPO，Stage4 为 Mid360 原始点云学生蒸馏；
+> **状态**: v0.1.9 新增管线；Stage1/2/3 为教师 PPO，Stage4 为 Mid360 深度图学生蒸馏；
+> 学生侧先用 `Mid360ElevationCompletion` 从带自遮挡的深度图直接回归机器人中心 2.5D 高程，
+> 再复用与教师一致的 `TerrainLocalEncoder(grid) + SlotMiTAEncoder`；
 > 地形编码统一采用 Slot Encoder 条件化的 Cross-MiTA（替代早期 AME2Encoder + MH-MiTA 组合）
 
 ---
@@ -60,7 +62,7 @@ Stage1/2/3 教师观测均为无噪特权观测，Stage4 学生才引入本体�
 | 观测 corruption | 关闭 | 关闭 | 关闭 | 学生本体开启 |
 | `push_jump` | 启用 | 启用 | 关闭 | 关闭 |
 | 域随机化 | 窄 | 宽 | 宽 | 宽 |
-| Mid360 原始点云 | 无 | 无 | 无 | 有 |
+| Mid360 深度图 | 无 | 无 | 无 | 有 |
 
 所有阶段机器人均为 `UNITREE_GO2_MID360_CFG`，指向修复版
 `User/Go2/Go2HeadMid360/go2_mid360.usd`，不携带 Orin NX。
@@ -84,10 +86,10 @@ Stage4 学生观测：
 | 组 | 用途 | 维度 |
 |----|------|------|
 | `proprioception_noised` | 带噪本体历史 | `45×20 = 900`，帧主序 `[B,20,45]` |
-| `mid360_points` | Mid360 射线命中点，base 系 xyz | `[B, 5760, 3]` |
-| `mid360_points_mask` | 有效点 mask | `[B, 5760]` |
+| `mid360_depth_image` | 结构化深度图 `(x,y,z,valid)`，base 系 | `[B, 32, 180, 4]` |
+| `mid360_body_label` | 自遮挡标签（用于补全网络辅助头） | `[B, 32, 180]` |
 
-Stage4 学生 Actor 使用 `proprioception_noised + mid360_points + mid360_points_mask`。
+Stage4 学生 Actor 使用 `proprioception_noised + mid360_depth_image`。
 Stage4 学生 Critic 保持特权 MLP，观测组与教师 Critic 相同。
 
 ### 2.3 动作、地形与传感器
@@ -99,7 +101,9 @@ Stage4 学生 Critic 保持特权 MLP，观测组与教师 Critic 相同。
 - 接触、IMU：200 Hz；高度扫描和足端检测：50 Hz。
 - Stage4 `head_mid360_scanner`：`RayCasterLidarCfg + Mid360GridPatternCfg`，
   `180×32=5760` 条静态网格射线，10 Hz 更新；输入直接使用 `ray_hits_b` 和
-  `ray_hits_mask`，不经过深度图转换或反投影。
+  `ray_hits_mask` 重组为结构化深度图；`mesh_prim_paths` 同时包含地面与
+  机器人腿连杆（thigh/calf/foot），并开启 `update_mesh_ids=True`，使深度图
+  包含真实部署环境的身体自遮挡点。
 
 ---
 
@@ -118,9 +122,9 @@ mapScans(561) ──► reshape [B,11,17,3] ──► TerrainLocalEncoder(grid)
                                               └─ concat → 187×64 terrain tokens
 
 SlotMiTAEncoder:
-  ├─ Slot Encoder(state_embedding) ──► 16 anchors
+  ├─ Slot Encoder(state_embedding) ──► 8 anchors
   ├─ 共享专家: softmax(anchor·K)·V ──► 池化 → global(64)
-  ├─ 每 anchor 选 top-32 局部专家
+  ├─ 每 anchor 选 top-8 局部专家
   ├─ state query 路由到 1 anchor
   └─ 局部注意力 ──► local(64)
 
@@ -144,10 +148,10 @@ flowchart TD
   C --> D["TerrainLocalEncoder grid<br/>pos_mlp 3→16 + CNN 1→8→48"]
   D --> T["terrain tokens 187×64"]
   subgraph SLOT["SlotMiTAEncoder"]
-    S --> SLC["Slot Encoder → 16 anchors"]
+    S --> SLC["Slot Encoder → 8 anchors"]
     T --> KV["K,V 投影"]
     SLC --> SH["共享专家 softmax(anchor·K)·V"]
-    SLC --> EX["每 slot 选 top-32 局部专家"]
+    SLC --> EX["每 slot 选 top-8 局部专家"]
     S --> QR["state query 路由到 1 slot"]
     EX --> LAT["局部注意力 → local 64"]
     SH --> GLB["池化 → global 64"]
@@ -187,11 +191,19 @@ proprioception_noised [B,20,45] ──► LSIOEncoder
                                      └─ short: 最近 3 帧 → 60
                                      └─ MLP[256,128] → state_embedding(64)
 
-mid360_points [B,5760,3] + mask ──► TerrainLocalEncoder(point: MLP 3→64)
-                                   ──► point tokens [B,5760,64]
+mid360_depth_image [B,32,180,4] ──► Mid360ElevationCompletion
+                                     ├─ encoder: 3×Conv stride2 + cyclic-pad
+                                     ├─ elevation head → z_grid [B,11,17]
+                                     ├─ confidence head → conf [B,11,17]
+                                     └─ body mask head → [B,32,180]（BCE 监督 + Play 可视化）
+
+z_grid + 固定(x,y)坐标 ──► [B,11,17,3] ──► TerrainLocalEncoder(grid)
+                                      ├─ pos_mlp(3→16) 位置编码
+                                      └─ CNN(1→8→48) 高程分支
+                                      └─ concat → 187×64 terrain tokens
 
 SlotMiTAEncoder（与教师同结构）
-  ├─ Slot Encoder(state_embedding) ──► 16 anchors
+  ├─ Slot Encoder(state_embedding) ──► 8 anchors
   ├─ 共享专家 → global(64)
   └─ 局部专家 + state query 路由 → local(64)
 
@@ -207,14 +219,21 @@ map embedding 对齐目标。
 flowchart TD
   subgraph SI["学生输入"]
     A2["proprioception_noised 20×45<br/>cmd + imu + gravity + joint + action"]
-    C2["mid360_points 5760×3 + mask"]
+    C2["mid360_depth_image 32×180×4<br/>(x,y,z,valid，含身体自遮挡)"]
     P2["critic 特权观测"]
   end
   A2 --> LS["LSIO: cmd(3) + long Conv1d(42→16,k5)→64<br/>+ short 最近3步→60"]
   LS --> S2["state_embedding 64"]
-  C2 --> D2["TerrainLocalEncoder point: MLP 3→64"]
-  D2 --> T2["point tokens 5760×64"]
-  S2 --> SL2["SlotMiTAEncoder (同教师)"]
+  C2 --> CP["Mid360ElevationCompletion<br/>CNN 编码 + 坐标条件解码"]
+  CP --> ZG["z_grid 11×17 + conf 11×17"]
+  CP -.-> BM["body mask 32×180<br/>教师网格阶段 BCE + Play 可视化"]
+  TGRID["教师 mapScans 17×11×3<br/>（教师网格阶段）"] --> SW{"网格源 switch"}
+  ZG --> ASM["组装 [B,11,17,3]"]
+  ASM --> SW
+  SW --> GATE["soft gate：token × conf<br/>+ 硬掩码 conf < 0.05"]
+  GATE --> D2["TerrainLocalEncoder grid<br/>pos_mlp 3→16 + CNN 1→8→48"]
+  D2 --> T2["terrain tokens 187×64"]
+  S2 --> SL2["SlotMiTAEncoder<br/>8 slots × 8 heads，top-8"]
   T2 --> SL2
   SL2 --> G2["map_embedding 64"]
   S2 --> F2["concat 128"]
@@ -225,26 +244,65 @@ flowchart TD
   Q2 --> R2["value V"]
   TCH["冻结教师 ActorCriticAttentionAME2"] --> TA["teacher actions (目标)"]
   TCH --> TE["teacher map_embedding (目标)"]
-  O2 --> LOSS["PPO + action蒸馏 MSE + embed对齐 MSE"]
+  O2 --> LOSS["L = PPO + λa·MSE(action) + λe·MSE(embed)<br/>+ 教师网格阶段：λg·L1(grid) + λc·BCE(conf) + λb·BCE(body)"]
   TA --> LOSS
   TE --> LOSS
+  ZG --> LOSS
+  BM -.-> LOSS
 ```
 
-### 4.2 Slot Encoder 与 Cross-MiTA
+### 4.2 Mid360 高程补全网络与课程切换
+
+文件：`rsl_rl/networks/mid360_elevation_completion.py`。
+
+`Mid360ElevationCompletion` 把 32×180 的结构化深度图直接回归为教师同格式的
+机器人中心 17×11 高程网格（z 与教师 `mapScans` 使用同一套 `scale=2.0,
+clip=(-1.5,1.5)` 归一化），另输出逐格置信度和逐像素自遮挡 mask。
+
+输入通道为 `(x, y, z, valid)`，其中 x/y/z 按 `max_distance` 归一化。编码器为
+三层 stride-2 卷积并做水平 cyclic padding（360° 环绕）；高程/置信度头通过
+可学习输出坐标嵌入做坐标条件解码；自遮挡头从最深特征上采样回原图分辨率。
+
+三个头的监督信号均来自 Stage4 环境内可免费获取的真值：
+
+| 头 | 真值 label | 损失 | 阶段 |
+|----|-----------|------|------|
+| elevation（z 网格） | 教师 `mapScans` 的 z 通道（17×11，归一化） | 有效格 L1 | 教师网格阶段 |
+| confidence | `|z_pred - z_teacher| < margin` 的 inlier 二值标签 | BCE | 教师网格阶段 |
+| body mask | `ray_mesh_ids`：0=地面、非 0=机器人连杆 | BCE | 教师网格阶段 |
+
+`TerrainLocalEncoder` 已收敛为 grid-only 实现，移除早期无序点云的 point 分支。
+
+Stage4 蒸馏采用两段课程：
+
+1. **教师网格阶段（默认启动）**：`use_teacher_grid=True`，学生局部编码器直接
+   使用教师 `mapScans` 网格；补全网络由监督损失（网格 L1 + 自遮挡 BCE）引导。
+2. **预测网格阶段**：当补全网格与教师网格的 L1（EMA）连续低于阈值后切换，
+   `use_teacher_grid=False`，学生改用自回归补全网格，补全网络经 map embedding
+   对齐梯度端到端继续训练。
+
+预测网格阶段的置信度采用**软门控**：地形 token 先乘以连续置信度做值缩放，
+仅对极低置信度（`< completion_conf_floor`，默认 0.05）保留硬掩码，避免完全
+不可观测区域注入垃圾信息；不再使用固定的 `>0.5` 硬阈值。
+
+切换配置：`completion_switch_warmup_iters=500`、`completion_switch_threshold=0.05`、
+`completion_switch_ema_decay=0.99`、`completion_switch_min_hold_iters=100`。
+
+### 4.3 Slot Encoder 与 Cross-MiTA
 
 文件：`rsl_rl/networks/slot_mita_encoder.py`、`rsl_rl/networks/lsio_encoder.py`。
 
-- Slot Encoder：可学习 slot basis + 对状态/指令融合嵌入的条件化，生成 `16` 个锚点。
+- Slot Encoder：可学习 slot basis + 对状态/指令融合嵌入的条件化，生成 `8` 个锚点。
 - 共享专家（全局）：每个锚点对全部地形 token 做 softmax 压缩，池化得到全局特征。
-- 路由专家（局部）：每个锚点选 `top-32` 个地形 KV；单一状态 query 路由到
+- 路由专家（局部）：每个锚点选 `top-8` 个地形 KV；单一状态 query 路由到
   `1` 个锚点，对其局部 KV 做 masked attention 得到局部特征。
 - map embedding = `MLP([global; local])`，采用“显式全局 + 局部”而非统一注意力输出。
-- 首版配置 `num_heads=8`、`token_dim=64`、`num_slots=16`、`top_k=32`。
+- 首版配置 `num_heads=8`、`token_dim=64`、`num_slots=8`、`top_k=8`。
 
 > `AME2Encoder`（`rsl_rl/networks/ame2_encoder.py`）与 `MHMiTA`
 > （`rsl_rl/networks/mh_mita.py`）已保留但不再被新管线引用。
 
-### 4.3 蒸馏损失
+### 4.4 蒸馏损失
 
 文件：`rsl_rl/algorithms/attention_distillation.py`。
 
@@ -254,11 +312,15 @@ L = PPO_surrogate
   - entropy
   + λ_action · MSE(student_action, teacher_action)
   + λ_embed  · MSE(student_map_embed, teacher_map_embed.detach())
+  + λ_grid   · L1(student_z_grid, teacher_z_grid)     （仅教师网格阶段）
+  + λ_body   · BCE(student_body_mask, body_label)      （仅教师网格阶段）
+  + λ_conf   · BCE(student_conf, inlier_label)          （仅教师网格阶段）
 ```
 
-当前 `λ_action=1.0`、`λ_embed=1.0`，教师全程冻结。
+当前 `λ_action=1.0`、`λ_embed=1.0`、`λ_grid=1.0`、`λ_body=0.1`、`λ_conf=0.5`，
+教师全程冻结。
 
-### 4.4 Stage4 配置
+### 4.5 Stage4 配置
 
 - `num_steps_per_env=24`
 - `max_iterations=8001`
@@ -282,7 +344,7 @@ Stage2（S2 地形，低速前向，宽域随机化，教师 PPO）
 Stage3（S2 地形，全向运动，教师 PPO，Cross-MiTA 编码器）
    │ Stage3 teacher checkpoint
    ▼
-Stage4（Mid360 原始点云 + LSIO + Cross-MiTA 学生蒸馏）
+Stage4（Mid360 深度图 → 高程补全 + LSIO + Cross-MiTA 学生蒸馏）
    ├─ 加载并冻结 Stage3 教师
    ├─ 学生驱动全部环境
    ├─ PPO + 动作蒸馏 + map embedding 对齐
@@ -329,9 +391,11 @@ Stage4（Mid360 原始点云 + LSIO + Cross-MiTA 学生蒸馏）
 ## 六、注意力可视化
 
 - 教师 Stage1/2/3：训练与回放均把 Cross-MiTA 的局部注意力写回
-  `base_map_scanner`，以 187 个高程点显示地形关注区域。
-- Stage4 学生：训练与回放均把 Cross-MiTA 的局部注意力写回
-  `head_mid360_scanner`，以 5760 个原始射线点显示关注区域。
+  `base_map_scanner`，以 187 个高程点显示地形关注区域（学生沿用 grid token，
+  因此同样以 187 点显示）。
+- Stage4 学生：训练与回放把 Cross-MiTA 局部注意力写回 `base_map_scanner`
+  （187 点）；回放时额外把补全网络的自遮挡 `body mask` 写回
+  `head_mid360_scanner`（5760 射线）用于区分身体点，训练时不显示 body mask。
 - `SlotMiTAEncoder` 返回的注意力为 `[B,H,1,P]`，把局部注意力 scatter 回地形
   token 轴，兼容既有 `_set_vis_attention` 接口。
 - `RayCasterLidar` 已新增 `_set_vis_attention` 接口；无 attention 时自动回退到
@@ -347,8 +411,10 @@ Stage4（Mid360 原始点云 + LSIO + Cross-MiTA 学生蒸馏）
 | `agents/rsl_rl_ppo_cfg_attention_walk_mid360_depth_10hz.py` | 教师 PPO 配置 |
 | `agents/rsl_rl_distillation_cfg_attention_walk_mid360_depth_10hz.py` | Stage4 学生蒸馏配置 |
 | `go2/__init__.py` | 任务注册 |
-| `rsl_rl/networks/mh_mita.py` | MH-MiTA 地形自注意力 |
-| `rsl_rl/networks/ame2_encoder.py` | AME-2 局部/全局地形编码器 |
+| `rsl_rl/networks/terrain_local_encoder.py` | 教师/学生共用的 grid 地形局部编码器 |
+| `rsl_rl/networks/lsio_encoder.py` | 学生 20 帧本体 LSIO 编码器 |
+| `rsl_rl/networks/slot_mita_encoder.py` | Slot 条件化 Cross-MiTA 地形编码器 |
+| `rsl_rl/networks/mid360_elevation_completion.py` | 深度图 → 2.5D 高程补全网络 |
 | `rsl_rl/modules/actor_critic_attention_mid360.py` | 教师策略 |
 | `rsl_rl/modules/student_attention_mid360.py` | 学生策略 |
 | `rsl_rl/algorithms/attention_distillation.py` | PPO + 蒸馏对齐算法 |
@@ -356,6 +422,9 @@ Stage4（Mid360 原始点云 + LSIO + Cross-MiTA 学生蒸馏）
 | `source/isaaclab_rl/isaaclab_rl/rsl_rl/rl_cfg_attention_mid360.py` | 新配置类 |
 | `source/isaaclab_rl/isaaclab_rl/rsl_rl/exporter_attention_mid360.py` | 学生 JIT 导出 |
 | `train_attention_mid360.py` / `play_attention_mid360.py` | 训练/回放入口 |
+
+> 早期 `rsl_rl/networks/mh_mita.py` 与 `rsl_rl/networks/ame2_encoder.py` 已保留
+> 但不再被本管线引用。
 
 ---
 

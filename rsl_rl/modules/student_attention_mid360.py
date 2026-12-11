@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Deployable AME-2 student with raw LiDAR points and slot-based Cross-MiTA."""
+"""Deployable AME-2 student with Mid360 depth-image elevation completion."""
 
 from __future__ import annotations
 
@@ -12,12 +12,30 @@ import torch.nn as nn
 from tensordict import TensorDict
 from torch.distributions import Normal
 
-from rsl_rl.networks import LSIOEncoder, MLP, SlotMiTAEncoder, TerrainLocalEncoder
+from rsl_rl.networks import (
+    LSIOEncoder,
+    MLP,
+    Mid360ElevationCompletion,
+    SlotMiTAEncoder,
+    TerrainLocalEncoder,
+)
 from rsl_rl.modules.actor_critic_attention_mid360 import ActorCriticAttentionAME2
 
 
 class StudentAttentionAME2(nn.Module):
-    """Student policy distilling from an AME-2 teacher."""
+    """Student policy distilling from an AME-2 teacher.
+
+    The deployable input is a structured Mid360 depth image.  A completion
+    network regresses the teacher's robot-centric Cartesian elevation grid,
+    which is then encoded by the same grid-mode local encoder and
+    SlotMiTAEncoder used by the teacher.
+
+    During early distillation the student's local encoder can be fed the
+    teacher grid directly (``use_teacher_grid == True``) while the completion
+    network is bootstrapped with supervised losses.  Once the predicted grid
+    is close enough to the teacher grid the student switches to its own
+    predicted grid (``use_teacher_grid == False``).
+    """
 
     is_recurrent: bool = False
 
@@ -27,25 +45,38 @@ class StudentAttentionAME2(nn.Module):
         obs_groups: dict[str, list[str]],
         num_actions: int,
         *,
-        point_obs_group: str = "mid360_points",
-        point_mask_obs_group: str = "mid360_points_mask",
+        depth_obs_group: str = "mid360_depth_image",
+        teacher_scan_group: str = "mapScans",
         proprio_obs_group: str = "proprioception_noised",
-        point_dim: int = 3,
+        scan_size_x: int = 17,
+        scan_size_y: int = 11,
+        scan_channels: int = 3,
         state_embedding_dim: int = 64,
         map_embedding_dim: int = 64,
         mha_embed_dim: int = 64,
         slot_num_heads: int = 8,
         slot_num_slots: int = 16,
-        slot_top_k: int = 32,
+        slot_top_k: int = 8,
         slot_routed_slots: int = 1,
         slot_layers: int = 1,
         slot_dropout: float = 0.05,
+        terrain_positional_dim: int = 16,
+        terrain_cnn_channels: tuple[int, ...] = (8, 48),
+        terrain_kernel_size: int = 5,
+        terrain_use_fusion: bool = False,
         history_length: int = 20,
         command_dim: int = 3,
         lsio_conv_channels: int = 16,
         lsio_kernel_size: int = 5,
         lsio_long_dim: int = 64,
         lsio_short_dim: int = 60,
+        completion_in_channels: int = 4,
+        completion_image_h: int = 32,
+        completion_image_w: int = 180,
+        completion_encoder_channels: tuple[int, ...] = (32, 64, 128),
+        completion_bottleneck_dim: int = 128,
+        completion_coord_dim: int = 16,
+        completion_conf_floor: float = 0.05,
         actor_hidden_dims: list[int] = [512, 256, 128],
         critic_hidden_dims: list[int] = [512, 256, 128],
         teacher_hidden_dims: list[int] = [512, 256, 128],
@@ -61,10 +92,13 @@ class StudentAttentionAME2(nn.Module):
             )
         super().__init__()
         self.obs_groups = obs_groups
-        self.point_obs_group = point_obs_group
-        self.point_mask_obs_group = point_mask_obs_group
+        self.depth_obs_group = depth_obs_group
+        self.teacher_scan_group = teacher_scan_group
         self.proprio_obs_group = proprio_obs_group
-        self.point_dim = point_dim
+        self.scan_size_x = scan_size_x
+        self.scan_size_y = scan_size_y
+        self.scan_channels = scan_channels
+        self.completion_conf_floor = completion_conf_floor
 
         proprio_dim = obs[proprio_obs_group].shape[-1]
         if obs[proprio_obs_group].ndim != 3 or obs[proprio_obs_group].shape[1] != history_length:
@@ -86,10 +120,26 @@ class StudentAttentionAME2(nn.Module):
             hidden_dims=(256, 128),
             activation=activation,
         )
+        self.student_completion = Mid360ElevationCompletion(
+            in_channels=completion_in_channels,
+            image_h=completion_image_h,
+            image_w=completion_image_w,
+            grid_h=scan_size_y,
+            grid_w=scan_size_x,
+            encoder_channels=completion_encoder_channels,
+            bottleneck_dim=completion_bottleneck_dim,
+            coord_dim=completion_coord_dim,
+            activation=activation,
+        )
         self.student_local_encoder = TerrainLocalEncoder(
-            in_channels=point_dim,
+            in_channels=scan_channels,
             out_dim=mha_embed_dim,
-            point_hidden_dims=(64,),
+            grid_h=scan_size_y,
+            grid_w=scan_size_x,
+            positional_dim=terrain_positional_dim,
+            cnn_channels=terrain_cnn_channels,
+            kernel_size=terrain_kernel_size,
+            use_fusion=terrain_use_fusion,
             activation=activation,
         )
         self.student_terrain_encoder = SlotMiTAEncoder(
@@ -120,6 +170,15 @@ class StudentAttentionAME2(nn.Module):
             activation=activation,
         )
 
+        # Fixed, teacher-identical Cartesian coordinates for the assembled grid.
+        # The teacher scales raw x/y by 2.0 after clipping, so the final x/y
+        # coordinates are linspace(-1.6, 1.6, 17) and linspace(-1.0, 1.0, 11).
+        x2 = torch.linspace(-1.6, 1.6, scan_size_x)
+        y2 = torch.linspace(-1.0, 1.0, scan_size_y)
+        grid_y2, grid_x2 = torch.meshgrid(y2, x2, indexing="ij")
+        self.register_buffer("grid_x2", grid_x2)
+        self.register_buffer("grid_y2", grid_y2)
+
         self.teacher = ActorCriticAttentionAME2(
             obs,
             {"basic": obs_groups["teacher_basic"], "scan": obs_groups["teacher_scan"], "critic": obs_groups["critic"]},
@@ -134,6 +193,10 @@ class StudentAttentionAME2(nn.Module):
             slot_routed_slots=slot_routed_slots,
             slot_layers=slot_layers,
             slot_dropout=slot_dropout,
+            terrain_positional_dim=terrain_positional_dim,
+            terrain_cnn_channels=terrain_cnn_channels,
+            terrain_kernel_size=terrain_kernel_size,
+            terrain_use_fusion=terrain_use_fusion,
             actor_hidden_dims=teacher_hidden_dims,
             critic_hidden_dims=critic_hidden_dims,
             activation=activation,
@@ -143,6 +206,9 @@ class StudentAttentionAME2(nn.Module):
         for parameter in self.teacher.parameters():
             parameter.requires_grad = False
         self.loaded_teacher = False
+
+        # Distillation curriculum switch.
+        self.use_teacher_grid = True
 
         self.noise_std_type = noise_std_type
         if noise_std_type == "scalar":
@@ -154,15 +220,57 @@ class StudentAttentionAME2(nn.Module):
         self.distribution: Normal | None = None
         self._last_map_embedding: torch.Tensor | None = None
         self._last_attention: torch.Tensor | None = None
+        self._last_elevation: torch.Tensor | None = None
+        self._last_confidence: torch.Tensor | None = None
+        self._last_teacher_grid: torch.Tensor | None = None
+        self._last_body_mask: torch.Tensor | None = None
+        self._last_body_mask_image: torch.Tensor | None = None
         Normal.set_default_validate_args(False)
+
+    def _completion_forward(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        depth = obs[self.depth_obs_group].permute(0, 3, 1, 2).contiguous()
+        elevation, confidence, body_mask = self.student_completion(depth)
+        self._last_body_mask_image = body_mask
+        # Store the body mask in ray order (azimuth-major) for sensor visualization.
+        self._last_body_mask = body_mask.transpose(1, 2).reshape(depth.shape[0], -1)
+        return elevation, confidence, body_mask
+
+    def _teacher_grid(self, obs: TensorDict) -> torch.Tensor:
+        return obs[self.teacher_scan_group].reshape(-1, self.scan_size_y, self.scan_size_x, self.scan_channels)
+
+    def _assemble_grid(self, elevation: torch.Tensor) -> torch.Tensor:
+        batch_size = elevation.shape[0]
+        x = self.grid_x2.unsqueeze(0).unsqueeze(-1).expand(batch_size, -1, -1, -1)
+        y = self.grid_y2.unsqueeze(0).unsqueeze(-1).expand(batch_size, -1, -1, -1)
+        return torch.cat((x, y, elevation.unsqueeze(-1)), dim=-1)
 
     def _student_encode(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         proprio = obs[self.proprio_obs_group]
-        points = obs[self.point_obs_group]
-        mask = obs[self.point_mask_obs_group].to(torch.bool)
         state_embedding = self.student_state_encoder(proprio)
-        local_features = self.student_local_encoder(points)
-        map_embedding, attention = self.student_terrain_encoder(local_features, state_embedding, point_mask=mask)
+        elevation, confidence, _ = self._completion_forward(obs)
+        teacher_grid = self._teacher_grid(obs)
+
+        self._last_elevation = elevation
+        self._last_confidence = confidence
+        self._last_teacher_grid = teacher_grid
+
+        if self.use_teacher_grid:
+            grid = teacher_grid
+            valid = torch.ones(
+                (grid.shape[0], self.scan_size_y * self.scan_size_x),
+                dtype=torch.bool,
+                device=grid.device,
+            )
+            local_features = self.student_local_encoder(grid)
+        else:
+            grid = self._assemble_grid(elevation)
+            # Soft gating: scale token values by the continuous confidence, and
+            # keep a conservative hard mask only for near-unobservable cells.
+            local_features = self.student_local_encoder(grid)
+            local_features = local_features * confidence.reshape(grid.shape[0], -1, 1)
+            valid = (confidence > self.completion_conf_floor).reshape(grid.shape[0], -1)
+
+        map_embedding, attention = self.student_terrain_encoder(local_features, state_embedding, point_mask=valid)
         self._last_map_embedding = map_embedding
         self._last_attention = attention
         return state_embedding, map_embedding, attention
@@ -221,6 +329,36 @@ class StudentAttentionAME2(nn.Module):
         return self.distribution.log_prob(actions).sum(dim=-1)
 
     @property
+    def last_predicted_elevation(self) -> torch.Tensor:
+        if self._last_elevation is None:
+            return torch.zeros(1, self.scan_size_y, self.scan_size_x)
+        return self._last_elevation
+
+    @property
+    def last_predicted_confidence(self) -> torch.Tensor:
+        if self._last_confidence is None:
+            return torch.zeros(1, self.scan_size_y, self.scan_size_x)
+        return self._last_confidence
+
+    @property
+    def last_teacher_grid(self) -> torch.Tensor:
+        if self._last_teacher_grid is None:
+            return torch.zeros(1, self.scan_size_y, self.scan_size_x, self.scan_channels)
+        return self._last_teacher_grid
+
+    @property
+    def body_mask(self) -> torch.Tensor:
+        if self._last_body_mask is None:
+            return torch.zeros(1, self.student_completion.image_h * self.student_completion.image_w)
+        return self._last_body_mask
+
+    @property
+    def body_mask_image(self) -> torch.Tensor:
+        if self._last_body_mask_image is None:
+            return torch.zeros(1, self.student_completion.image_h, self.student_completion.image_w)
+        return self._last_body_mask_image
+
+    @property
     def mha_attention_weights(self) -> torch.Tensor:
         if self._last_attention is None:
             return torch.zeros(1, 1)
@@ -250,6 +388,7 @@ class StudentAttentionAME2(nn.Module):
             }
             for name, module in (
                 ("state_encoder", self.student_state_encoder),
+                ("completion", self.student_completion),
                 ("local_encoder", self.student_local_encoder),
                 ("terrain_encoder", self.student_terrain_encoder),
                 ("actor", self.student_actor),
@@ -262,6 +401,12 @@ class StudentAttentionAME2(nn.Module):
                     module.load_state_dict(sub_state, strict=strict)
             if "std" in student_keys:
                 self.std.data.copy_(student_keys["std"])
+            teacher_keys = {
+                key[len("teacher.") :]: value for key, value in state_dict.items() if key.startswith("teacher.")
+            }
+            if teacher_keys:
+                self.teacher.load_state_dict(teacher_keys, strict=False)
+            self.teacher.eval()
             self.loaded_teacher = True
             return True
 
@@ -275,4 +420,3 @@ class StudentAttentionAME2(nn.Module):
         self.teacher.eval()
         self.loaded_teacher = True
         return False
-

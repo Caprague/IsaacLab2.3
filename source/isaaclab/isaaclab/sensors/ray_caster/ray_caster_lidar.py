@@ -175,6 +175,10 @@ class RayCasterLidar(MultiMeshRayCaster):
         self._data.frame_id = torch.zeros(self._num_envs, device=self.device)
         if self.cfg.return_distance:
             self._data.ray_distance = torch.zeros(self._num_envs, self.num_rays, device=self.device)
+        if self.cfg.update_mesh_ids:
+            self._data.ray_mesh_ids = torch.zeros(
+                self._num_envs, self.num_rays, device=self.device, dtype=torch.int16
+            )
 
         self._original_ray_directions = self.ray_directions.clone()
 

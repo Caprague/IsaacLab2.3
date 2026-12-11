@@ -36,7 +36,7 @@ class RslRlPpoActorCriticAttentionAME2Cfg:
     mha_embed_dim: int = 64
     slot_num_heads: int = 8
     slot_num_slots: int = 16
-    slot_top_k: int = 32
+    slot_top_k: int = 8
     slot_routed_slots: int = 1
     slot_layers: int = 1
     slot_dropout: float = 0.05
@@ -62,25 +62,38 @@ class RslRlAttentionDistillationPolicyCfg:
     class_name: str = "StudentAttentionAME2"
 
     init_noise_std: float = MISSING
-    point_obs_group: str = "mid360_points"
-    point_mask_obs_group: str = "mid360_points_mask"
+    depth_obs_group: str = "mid360_depth_image"
+    teacher_scan_group: str = "mapScans"
     proprio_obs_group: str = "proprioception_noised"
-    point_dim: int = 3
+    scan_size_x: int = 17
+    scan_size_y: int = 11
+    scan_channels: int = 3
     state_embedding_dim: int = 64
     map_embedding_dim: int = 64
     mha_embed_dim: int = 64
     slot_num_heads: int = 8
     slot_num_slots: int = 16
-    slot_top_k: int = 32
+    slot_top_k: int = 8
     slot_routed_slots: int = 1
     slot_layers: int = 1
     slot_dropout: float = 0.05
+    terrain_positional_dim: int = 16
+    terrain_cnn_channels: tuple[int, ...] = (8, 48)
+    terrain_kernel_size: int = 5
+    terrain_use_fusion: bool = False
     history_length: int = 20
     command_dim: int = 3
     lsio_conv_channels: int = 16
     lsio_kernel_size: int = 5
     lsio_long_dim: int = 64
     lsio_short_dim: int = 60
+    completion_in_channels: int = 4
+    completion_image_h: int = 32
+    completion_image_w: int = 180
+    completion_encoder_channels: tuple[int, ...] = (32, 64, 128)
+    completion_bottleneck_dim: int = 128
+    completion_coord_dim: int = 16
+    completion_conf_floor: float = 0.05
     actor_hidden_dims: list[int] = MISSING
     critic_hidden_dims: list[int] = MISSING
     teacher_hidden_dims: list[int] = MISSING
@@ -109,6 +122,16 @@ class RslRlAttentionDistillationAlgorithmCfg:
     embed_distill_weight: float = 1.0
     loss_type: str = "mse"
     optimizer: str = "adam"
+    completion_grid_weight: float = 1.0
+    completion_body_weight: float = 0.1
+    completion_conf_weight: float = 0.5
+    completion_conf_error_margin: float = 0.1
+    completion_switch_warmup_iters: int = 500
+    completion_switch_threshold: float = 0.05
+    completion_switch_ema_decay: float = 0.99
+    completion_switch_min_hold_iters: int = 100
+    teacher_scan_group: str = "mapScans"
+    body_label_group: str = "mid360_body_label"
 
 
 @configclass

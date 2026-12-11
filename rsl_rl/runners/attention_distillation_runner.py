@@ -70,8 +70,8 @@ class AttentionDistillationRunner:
         self.writer = SummaryWriter(log_dir=self.log_dir, flush_secs=10)
 
     def _visualize_attention(self) -> None:
-        """Write AME-2 map attention to the raw LiDAR point visualizer."""
-        sensor = getattr(self.env.unwrapped.scene, "head_mid360_scanner", None)
+        """Write AME-2 map attention to the teacher elevation scanner visualizer."""
+        sensor = getattr(self.env.unwrapped.scene, "base_map_scanner", None)
         if sensor is None or not hasattr(sensor, "_set_vis_attention"):
             return
         attention = self.alg.policy.mha_attention_weights
@@ -161,6 +161,10 @@ class AttentionDistillationRunner:
                 "optimizer_state_dict": self.alg.optimizer.state_dict(),
                 "iter": self.current_learning_iteration,
                 "infos": infos,
+                "use_teacher_grid": bool(self.alg.policy.use_teacher_grid),
+                "completion_ema": self.alg.completion_ema,
+                "hold_counter": self.alg.hold_counter,
+                "update_count": self.alg.update_count,
             },
             path,
         )
@@ -172,6 +176,14 @@ class AttentionDistillationRunner:
             self.alg.optimizer.load_state_dict(loaded["optimizer_state_dict"])
         if resumed:
             self.current_learning_iteration = loaded["iter"]
+            if "use_teacher_grid" in loaded:
+                self.alg.policy.use_teacher_grid = bool(loaded["use_teacher_grid"])
+            if "completion_ema" in loaded:
+                self.alg.completion_ema = loaded["completion_ema"]
+            if "hold_counter" in loaded:
+                self.alg.hold_counter = loaded["hold_counter"]
+            if "update_count" in loaded:
+                self.alg.update_count = loaded["update_count"]
         return loaded.get("infos", {})
 
     def get_inference_policy(self, device: str | None = None):
@@ -183,6 +195,10 @@ class AttentionDistillationRunner:
     @property
     def mha_attention_weights(self) -> torch.Tensor:
         return self.alg.policy.mha_attention_weights
+
+    @property
+    def body_mask_weights(self) -> torch.Tensor:
+        return self.alg.policy.body_mask
 
     def add_git_repo_to_log(self, repo_file_path: str) -> None:
         self.git_status_repos.append(repo_file_path)
