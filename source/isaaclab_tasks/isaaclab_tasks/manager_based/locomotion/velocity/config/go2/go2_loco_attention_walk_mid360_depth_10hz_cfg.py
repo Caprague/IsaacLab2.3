@@ -133,8 +133,14 @@ class Mid360SceneCfg(_OldSceneCfg):
     """Scene with the repaired Mid360 Go2 and an optional raw LiDAR."""
 
     robot: ArticulationCfg = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
-    base_map_scanner: RayCasterColorCfg = _OldSceneCfg.base_map_scanner.replace(
-        offset=RayCasterColorCfg.OffsetCfg(pos=(0.4, 0.0, 20.0))
+    base_map_scanner: RayCasterColorCfg = RayCasterColorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/base",
+        offset=RayCasterColorCfg.OffsetCfg(pos=(0.4, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.GridPatternCfg(resolution=0.1, size=(1.6, 1.0)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
     )
     head_mid360_scanner: RayCasterLidarCfg | None = None
 
@@ -144,7 +150,7 @@ class Mid360ObservationsCfg(_OldObservationsCfg):
     """Teacher observations plus the Stage4 student raw-point groups."""
 
     @configclass
-    class MapScans(_OldObservationsCfg.MapScans):
+    class MapScans(ObsGroup):
         height_scan_3d = ObsTerm(
             func=_forward_map_scan_3d,
             params={"sensor_cfg": SceneEntityCfg("base_map_scanner")},
@@ -156,6 +162,11 @@ class Mid360ObservationsCfg(_OldObservationsCfg):
                 sample_bias_per_component=False,
             ),
         )
+
+        def __post_init__(self):
+            self.enable_corruption = True
+            self.concatenate_terms = True
+            self.history_length = 1
 
     mapScans: MapScans = MapScans()
 
