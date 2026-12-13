@@ -86,6 +86,12 @@ def _validate_teacher_checkpoint_stage(checkpoint_path: str, required_stage: str
         raise FileNotFoundError(f"Teacher checkpoint metadata not found: {params_path}")
     teacher_cfg = load_yaml(params_path)
     actual_stage = teacher_cfg.get("env_stage")
+    if actual_stage is None:
+        # Legacy Attention Walk checkpoints predate the ``env_stage`` metadata.
+        # They use the same ActorCriticAttention layout and are treated as an
+        # already mature teacher for distillation.
+        print("[INFO] Legacy teacher checkpoint detected (no env_stage metadata); skipping stage validation.")
+        return
     if actual_stage != required_stage:
         raise ValueError(
             f"Teacher checkpoint stage mismatch: expected '{required_stage}', found '{actual_stage}'."
