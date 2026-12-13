@@ -85,6 +85,22 @@ class AttentionDistillationRunner:
         attention = ((attention / row_max) * 100.0).round().long().clamp(0, 100)
         sensor._set_vis_attention(attention.flatten())
 
+    def _log_episode_infos(self, episode_infos: list[dict], iteration: int) -> None:
+        """Log reward, curriculum, termination and command statistics from the environment."""
+        if self.writer is None:
+            return
+        keys = dict.fromkeys(key for info in episode_infos for key in info)
+        for key in keys:
+            values = [
+                torch.as_tensor(info[key], device=self.device, dtype=torch.float32).detach().reshape(-1)
+                for info in episode_infos
+                if key in info
+            ]
+            values = [value for value in values if value.numel() > 0]
+            if values:
+                tag = key if "/" in key else f"Episode/{key}"
+                self.writer.add_scalar(tag, torch.cat(values).mean().item(), iteration)
+
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         if not self.alg.policy.loaded_teacher:
             raise ValueError("Teacher model parameters not loaded.")
@@ -105,6 +121,7 @@ class AttentionDistillationRunner:
         tot_iter = start_iter + num_learning_iterations
 
         for iteration in range(start_iter, tot_iter):
+            episode_infos = []
             start = time.time()
             with torch.inference_mode():
                 for _ in range(self.num_steps_per_env):
@@ -114,6 +131,14 @@ class AttentionDistillationRunner:
                     self.alg.process_env_step(obs, rewards, dones, extras)
                     self._visualize_attention()
                     if self.log_dir is not None:
+                        info = extras.get("episode", extras.get("log", {}))
+                        # Snapshot values: environment managers may reuse their log dictionaries.
+                        episode_infos.append(
+                            {
+                                key: value.detach().clone() if isinstance(value, torch.Tensor) else value
+                                for key, value in info.items()
+                            }
+                        )
                         cur_reward_sum += rewards
                         cur_episode_length += 1
                         new_ids = (dones > 0).nonzero(as_tuple=False)
@@ -136,6 +161,7 @@ class AttentionDistillationRunner:
                 )
 
             if self.log_dir is not None and self.writer is not None:
+                self._log_episode_infos(episode_infos, iteration)
                 for key, value in loss_dict.items():
                     self.writer.add_scalar(f"Loss/{key}", value, iteration)
                 self.writer.add_scalar("Loss/learning_rate", self.alg.learning_rate, iteration)
