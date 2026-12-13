@@ -1,6 +1,7 @@
 # 总结：Go2-Attention-Mid360Depth-10Hz 训练管线现状
 
-> **日期**: 2026-12-13（教师回退旧 MHA、学生地形融合改为完整 MiTA 后的最终形态更新）
+> **日期**: 2026-12-13（教师回退旧 MHA、学生地形融合改为完整 MiTA；补全网络改为
+> 50Hz 状态条件化、LSIO 历史 10 步、补全网络瘦身后的形态更新）
 > **范围**: `Go2-Loco-Attention-Walk-Mid360Depth-10Hz` 独立管线的配置、网络架构与训练流程
 > **状态**: v0.1.9 管线；Stage1/2/3 使用旧 Attention Walk 的
 > `ActorCriticAttention` 教师结构；Stage4 使用 Mid360 深度图学生蒸馏。
@@ -88,7 +89,7 @@ Stage4 学生观测：
 
 | 组 | 用途 | 维度 |
 |----|------|------|
-| `proprioception_noised` | 带噪本体历史 | `45×20 = 900`，帧主序 `[B,20,45]` |
+| `proprioception_noised` | 带噪本体历史 | `45×10 = 450`，帧主序 `[B,10,45]` |
 | `mid360_depth_image` | 结构化深度图 `(x,y,z,valid)`，base 系 | `[B, 32, 180, 4]` |
 | `mid360_body_label` | 自遮挡标签（用于补全网络辅助头） | `[B, 32, 180]` |
 
@@ -183,16 +184,17 @@ Stage2/3 保留。该设置与旧 Attention Walk 的 Stage1/2/3 配置一致。
 文件：`rsl_rl/modules/student_attention_mid360.py`。
 
 ```text
-proprioception_noised [B,20,45] ──► LSIOEncoder
+proprioception_noised [B,10,45] ──► LSIOEncoder
                                      ├─ cmd(3, 最近帧)
-                                     ├─ long: Conv1d(42→16,k5) over 20 帧 → 64
+                                     ├─ long: Conv1d(42→16,k5) over 10 帧 → 64
                                      └─ short: 最近 3 帧 → 60
                                      └─ MLP[256,128] → state_embedding(64)
 
 mid360_depth_image [B,32,180,4] ──► Mid360ElevationCompletion
-                                     ├─ encoder: 3×Conv stride2 + cyclic-pad
-                                     ├─ elevation head → z_grid [B,11,17]
-                                     ├─ confidence head → conf [B,11,17]
+state_embedding(64) ──► 状态条件（50Hz）──► Mid360ElevationCompletion
+                                     ├─ encoder: 3×Conv stride2 + cyclic-pad（10Hz 深度内容）
+                                     ├─ elevation head → z_grid [B,11,17]（50Hz，随状态更新）
+                                     ├─ confidence head → conf [B,11,17]（50Hz）
                                      └─ body mask head → [B,32,180]
 
 z_grid + 固定(x,y)坐标 ──► [B,11,17,3] ──► TerrainLocalEncoder(grid)
@@ -216,14 +218,15 @@ student critic = student critic MLP[512,256,128](特权观测) ──► [B,1]
 ```mermaid
 flowchart TD
   subgraph SI["学生输入"]
-    A2["proprioception_noised 20×45"]
+    A2["proprioception_noised 10×45"]
     C2["mid360_depth_image 32×180×4"]
     P2["critic 特权观测"]
   end
   A2 --> LS["LSIO: cmd + long Conv1d + short MLP"]
   LS --> S2["state_embedding 64"]
   C2 --> CP["Mid360ElevationCompletion"]
-  CP --> ZG["z_grid 11×17 + conf 11×17"]
+  S2 -.->|"50Hz 状态条件"| CP
+  CP --> ZG["z_grid 11×17 + conf 11×17（50Hz）"]
   CP -.-> BM["body mask 32×180"]
   TGRID["教师 mapScans 17×11×3"] --> SW{"网格源 switch"}
   ZG --> ASM["组装 [B,11,17,3]"]
@@ -262,6 +265,16 @@ clip=(-1.5,1.5)` 归一化），另输出逐格置信度和逐像素自遮挡 ma
 输入通道为 `(x, y, z, valid)`。编码器为三层 stride-2 卷积并做水平 cyclic
 padding（360° 环绕）；高程/置信度头通过可学习输出坐标嵌入做坐标条件解码；
 自遮挡头从最深特征上采样回原图分辨率。
+
+补全网络被进一步改造为**多速率状态条件化**：深度图内容以 10 Hz 刷新，而高程
+与置信度解码头额外接受 LSIO 的 50 Hz `state_embedding`（经 `Linear(64→32)` 投影
+后拼入坐标条件）。因此两次深度帧之间即使深度内容不变，补全网格也会随本体状态
+更新，追踪机器人自运动并输出 50 Hz 的 `z_grid/confidence`。该 50 Hz 输出直接
+由 50 Hz 的教师 `mapScans` 网格监督，消除了此前"10 Hz 冻结预测对齐 50 Hz 移动
+目标"造成的训练失配。
+
+精简后的补全配置：`completion_encoder_channels=(16,32,64)`、
+`completion_bottleneck_dim=64`、`completion_state_cond_dim=32`。
 
 | 头 | 真值 label | 损失 | 阶段 |
 |----|-----------|------|------|
@@ -428,9 +441,9 @@ Stage4（Mid360 深度图 → 高程补全 + LSIO + SlotMiTA 学生蒸馏）
 | `go2/__init__.py` | 任务注册 |
 | `rsl_rl/modules/actor_critic_attention.py` | 旧教师网络与状态/地图编码导出 |
 | `rsl_rl/networks/terrain_local_encoder.py` | 学生 grid 地形局部编码器 |
-| `rsl_rl/networks/lsio_encoder.py` | 学生 20 帧本体 LSIO 编码器 |
+| `rsl_rl/networks/lsio_encoder.py` | 学生 10 帧本体 LSIO 编码器 |
 | `rsl_rl/networks/slot_mita_encoder.py` | 学生 SlotMiTA 统一注意力融合 |
-| `rsl_rl/networks/mid360_elevation_completion.py` | 深度图 → 2.5D 高程补全网络 |
+| `rsl_rl/networks/mid360_elevation_completion.py` | 深度图 + 50Hz 状态 → 2.5D 高程补全网络 |
 | `rsl_rl/modules/student_attention_mid360.py` | 学生策略 |
 | `rsl_rl/algorithms/attention_distillation.py` | PPO + 动作/状态/map/补全蒸馏 |
 | `rsl_rl/runners/attention_distillation_runner.py` | Stage4 runner |
@@ -448,6 +461,8 @@ Stage4（Mid360 深度图 → 高程补全 + LSIO + SlotMiTA 学生蒸馏）
 - Stage1 旧教师结构已通过 Isaac Sim headless 冒烟。
 - 旧 Attention Walk Stage3 checkpoint 已实际加载为冻结教师，动作、状态编码、
   地图编码三类对齐接口均正常。
+- 补全网络状态条件化（50Hz 状态 + 10Hz 深度 → 50Hz 高程）、LSIO 历史缩减为
+  10 步、补全网络瘦身均已通过本机 Stage4 headless 冒烟。
 - 仍需在服务器执行：Stage1–3 当前形态的完整重训、Stage4 长时蒸馏、回放导出，
   以及旧 `Go2-Loco-Attention-Walk` 任务回归。
 

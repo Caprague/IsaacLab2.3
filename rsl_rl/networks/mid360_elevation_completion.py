@@ -6,8 +6,13 @@
 """Mid360 depth image to robot-centric 2.5D elevation completion.
 
 This module regresses the teacher's robot-centric Cartesian elevation grid
-(17 x 11, matching ``base_map_scanner``) directly from a structured Mid360
-depth image that may contain self-body occlusion and LiDAR dropout.
+(17 x 11, matching ``base_map_scanner``) from a structured Mid360 depth image
+that may contain self-body occlusion and LiDAR dropout.  The depth image is
+refreshed at 10 Hz, while an optional proprioception state embedding is
+injected at the 50 Hz control rate.  Conditioning the elevation and confidence
+decoders on that state embedding lets the predicted grid track the robot's
+ego-motion between depth refreshes instead of staying frozen until the next
+LiDAR frame.
 
 The network has three heads:
 
@@ -46,6 +51,8 @@ class Mid360ElevationCompletion(nn.Module):
         encoder_channels: tuple[int, ...] = (32, 64, 128),
         bottleneck_dim: int = 128,
         coord_dim: int = 16,
+        state_dim: int = 64,
+        state_cond_dim: int = 32,
         activation: str = "elu",
     ) -> None:
         super().__init__()
@@ -58,6 +65,8 @@ class Mid360ElevationCompletion(nn.Module):
         self.grid_h = grid_h
         self.grid_w = grid_w
         self.num_cells = grid_h * grid_w
+        self.state_dim = state_dim
+        self.state_cond_dim = state_cond_dim
 
         act = resolve_nn_activation(activation)
 
@@ -84,17 +93,19 @@ class Mid360ElevationCompletion(nn.Module):
             hidden_dims=(bottleneck_dim,),
             activation=activation,
         )
+        self.state_proj = nn.Linear(state_dim, state_cond_dim)
 
         # Coordinate-conditioned decoders for the Cartesian grid heads.
         self.coord_embed = nn.Parameter(torch.randn(self.num_cells, coord_dim) * 0.02)
+        head_input_dim = bottleneck_dim + coord_dim + state_cond_dim
         self.elevation_head = MLP(
-            input_dim=bottleneck_dim + coord_dim,
+            input_dim=head_input_dim,
             output_dim=1,
             hidden_dims=(bottleneck_dim,),
             activation=activation,
         )
         self.confidence_head = MLP(
-            input_dim=bottleneck_dim + coord_dim,
+            input_dim=head_input_dim,
             output_dim=1,
             hidden_dims=(bottleneck_dim,),
             activation=activation,
@@ -126,11 +137,15 @@ class Mid360ElevationCompletion(nn.Module):
         )
         return self.body_out(x).squeeze(1)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor, state: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Predict elevation, confidence and body mask.
 
         Args:
             x: Depth image ``[B, in_channels, image_h, image_w]`` in NCHW order.
+            state: Optional 50 Hz proprioception state embedding ``[B, state_dim]``.
+                When omitted, a zero state condition is used.
 
         Returns:
             Tuple ``(elevation [B, grid_h, grid_w], confidence [B, grid_h, grid_w],
@@ -142,7 +157,17 @@ class Mid360ElevationCompletion(nn.Module):
         bottleneck = self.bottleneck(feature.flatten(1))
         batch_size = x.shape[0]
         coord = self.coord_embed.unsqueeze(0).expand(batch_size, -1, -1)
-        condition = torch.cat((bottleneck.unsqueeze(1).expand(-1, self.num_cells, -1), coord), dim=-1)
+        state_cond = self.state_proj(state) if state is not None else torch.zeros(
+            batch_size, self.state_cond_dim, device=x.device
+        )
+        condition = torch.cat(
+            (
+                bottleneck.unsqueeze(1).expand(-1, self.num_cells, -1),
+                coord,
+                state_cond.unsqueeze(1).expand(-1, self.num_cells, -1),
+            ),
+            dim=-1,
+        )
         elevation = self.elevation_head(condition).squeeze(-1).view(batch_size, self.grid_h, self.grid_w)
         confidence = torch.sigmoid(self.confidence_head(condition).squeeze(-1).view(batch_size, self.grid_h, self.grid_w))
         body_mask = torch.sigmoid(self._decode_body(feature))

@@ -76,6 +76,7 @@ class StudentAttentionAME2(nn.Module):
         completion_encoder_channels: tuple[int, ...] = (32, 64, 128),
         completion_bottleneck_dim: int = 128,
         completion_coord_dim: int = 16,
+        completion_state_cond_dim: int = 32,
         completion_conf_floor: float = 0.05,
         actor_hidden_dims: list[int] = [512, 256, 128],
         critic_hidden_dims: list[int] = [512, 256, 128],
@@ -129,6 +130,8 @@ class StudentAttentionAME2(nn.Module):
             encoder_channels=completion_encoder_channels,
             bottleneck_dim=completion_bottleneck_dim,
             coord_dim=completion_coord_dim,
+            state_dim=state_embedding_dim,
+            state_cond_dim=completion_state_cond_dim,
             activation=activation,
         )
         self.student_local_encoder = TerrainLocalEncoder(
@@ -220,9 +223,11 @@ class StudentAttentionAME2(nn.Module):
         self._last_body_mask_image: torch.Tensor | None = None
         Normal.set_default_validate_args(False)
 
-    def _completion_forward(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _completion_forward(
+        self, obs: TensorDict, state_embedding: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         depth = obs[self.depth_obs_group].permute(0, 3, 1, 2).contiguous()
-        elevation, confidence, body_mask = self.student_completion(depth)
+        elevation, confidence, body_mask = self.student_completion(depth, state_embedding)
         self._last_body_mask_image = body_mask
         # Store the body mask in ray order (azimuth-major) for sensor visualization.
         self._last_body_mask = body_mask.transpose(1, 2).reshape(depth.shape[0], -1)
@@ -240,7 +245,7 @@ class StudentAttentionAME2(nn.Module):
     def _student_encode(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         proprio = obs[self.proprio_obs_group]
         state_embedding = self.student_state_encoder(proprio)
-        elevation, confidence, _ = self._completion_forward(obs)
+        elevation, confidence, _ = self._completion_forward(obs, state_embedding)
         teacher_grid = self._teacher_grid(obs)
 
         self._last_elevation = elevation

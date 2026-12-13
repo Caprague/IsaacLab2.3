@@ -93,6 +93,7 @@ class RslRlAttentionDistillationPolicyCfg:
     completion_encoder_channels: tuple[int, ...] = (32, 64, 128)
     completion_bottleneck_dim: int = 128
     completion_coord_dim: int = 16
+    completion_state_cond_dim: int = 32
     completion_conf_floor: float = 0.05
     actor_hidden_dims: list[int] = MISSING
     critic_hidden_dims: list[int] = MISSING

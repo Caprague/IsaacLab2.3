@@ -223,3 +223,46 @@
 - 修复视频全黑：`ManagerBasedRLEnv.render(recompute=True)` 在存在 RTX 相机时并
   不会真正触发渲染，改用 wrapper 显式调用 `env.sim.render()` 后再读相机
   annotator，并加最多 4 次重试吸收渲染器预热；复验帧 mean≈164、std≈44，非黑。
+
+---
+
+## 2026-12-13 第六轮改造：补全网络 50Hz 状态条件化 + LSIO/补全瘦身
+
+### 目标
+- 让 Mid360 补全网络接受 10 Hz 深度内容与 50 Hz 本体状态嵌入，输出跟随本体状态
+  更新的 50 Hz 高程/置信度网格，消除"10 Hz 冻结预测对齐 50 Hz 移动教师网格"的失配。
+- 缩减 LSIO 历史长度（20 → 10 步）与补全网络参数量。
+
+### 改动文件
+- `rsl_rl/networks/mid360_elevation_completion.py`
+  - 新增 `state_dim=64`、`state_cond_dim=32` 与 `state_proj=Linear(64→32)`；
+    elevation/confidence 解码头输入由 `bottleneck+coord` 扩展为
+    `bottleneck+coord+state_cond`，`forward(x, state=None)` 支持状态条件（None 时补零）。
+- `rsl_rl/modules/student_attention_mid360.py`
+  - `_student_encode` 先算 `state_embedding`，再以 `_completion_forward(obs, state_embedding)`
+    得到 50 Hz 补全网格；新增 `completion_state_cond_dim` 参数并透传给补全网络。
+- `source/isaaclab_rl/isaaclab_rl/rsl_rl/rl_cfg_attention_mid360.py`
+  - `RslRlAttentionDistillationPolicyCfg` 新增 `completion_state_cond_dim: int = 32`。
+- `agents/rsl_rl_distillation_cfg_attention_walk_mid360_depth_10hz.py`
+  - `history_length=20 → 10`；`completion_encoder_channels=(32,64,128) → (16,32,64)`；
+    `completion_bottleneck_dim=128 → 64`；新增 `completion_state_cond_dim=32`。
+- `go2_loco_attention_walk_mid360_depth_10hz_cfg.py`
+  - `ProprioceptionNoised.history_length = 20 → 10`。
+- `scripts/tools/test/test_attention_mid360_pipeline.py`
+  - 静态断言 `history_length=20` → `history_length=10`。
+
+### 监督更新机制
+- 教师 `mapScans`（`base_map_scanner`，50 Hz）在 Stage4 仍作为 teacher/critic 观测存在；
+  `attention_distillation.py` 的 `completion_grid_loss` 用 `last_teacher_grid`（50 Hz）
+  直接监督 `last_predicted_elevation`（现为状态条件化的 50 Hz 输出），机制无需新增。
+- `use_teacher_grid` 课程与误差 EMA 切换逻辑不变。
+
+### 参数量变化
+- 补全网络：1,920,659 → 约 526,467（-73%）。
+- LSIO（历史 10 步）：101,364 → 91,124（-10%）。
+
+### 验证
+- `py_compile` 通过；纯 PyTorch 静态 12 项、LSIO/补全单测 5 项通过。
+- 状态条件化验证：固定深度、扰动状态，补全 elevation 输出随之变化。
+- 本机 Stage4 蒸馏 0 迭代 headless 冒烟（legacy teacher `model_42000.pt`）通过，
+  观测 `proprioception_noised=(2,10,45)`，策略正常构建并加载教师。

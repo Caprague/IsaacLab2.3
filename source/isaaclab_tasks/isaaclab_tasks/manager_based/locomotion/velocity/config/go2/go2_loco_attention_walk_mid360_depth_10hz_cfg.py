@@ -412,7 +412,7 @@ class Mid360ObservationsCfg:
         def __post_init__(self):
             self.enable_corruption = True
             self.concatenate_terms = True
-            self.history_length = 20
+            self.history_length = 10
             self.flatten_history_dim = False
 
     @configclass

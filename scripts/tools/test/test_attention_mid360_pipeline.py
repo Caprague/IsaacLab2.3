@@ -53,7 +53,7 @@ def test_teacher_and_student_agent_configs():
     assert "basic_obs_history_length=3" in teacher
     assert "RslRlAttentionDistillationPolicyCfg" in student
     assert "required_teacher_stage = \"stage3\"" in student
-    assert "history_length=20" in student
+    assert "history_length=10" in student
     assert "slot_num_slots=8" in student
     assert "slot_top_k=8" in student
     assert "action_distill_weight=1.0" in student
