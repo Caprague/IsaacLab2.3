@@ -198,7 +198,8 @@ mid360_depth_image [B,32,180,4] ──► Mid360ElevationCompletion
 z_grid + 固定(x,y)坐标 ──► [B,11,17,3] ──► TerrainLocalEncoder(grid)
                                       └─ terrain tokens [B,187,64]
 
-terrain tokens ──► SlotMiTAEncoder
+state_embedding(64) ─┐
+terrain tokens ───────┼─► SlotMiTAEncoder
                                       ├─ Slot Encoder 生成 state-conditioned landmarks
                                       ├─ 共享 landmark keys/values
                                       └─ 局部 top-k 路由 experts
@@ -231,6 +232,7 @@ flowchart TD
   GATE --> D2["TerrainLocalEncoder grid"]
   D2 --> T2["terrain tokens 187×64"]
   T2 --> MTA["SlotMiTAEncoder<br/>shared landmarks + local top-k experts<br/>统一 softmax + 输出投影"]
+  S2 --> MTA
   MTA --> G2["map_embedding 64"]
   S2 --> F2["concat 128"]
   G2 --> F2
