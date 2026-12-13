@@ -222,15 +222,10 @@ class Go2AttentionMid360EnvCfg(_OldGo2LocomotionSkillEnvCfg):
         self.sim.physics_material = self.scene.terrain.physics_material
         self.sim.physx.gpu_max_rigid_patch_count = 20 * 2**17
 
-        # Follow the old Attention Walk observation schedule: Stage1 is noiseless
-        # for bootstrapping, Stage2/3 enable sensor corruption, and Stage4 keeps
-        # teacher observations clean for distillation.
-        if self.stage in ("stage2", "stage3"):
-            self.observations.proprioception.enable_corruption = True
-            self.observations.mapScans.enable_corruption = True
-        else:
-            self.observations.proprioception.enable_corruption = False
-            self.observations.mapScans.enable_corruption = False
+        # Teacher observations stay clean for every stage.  Only the Stage4
+        # student sees corrupted proprioception and the noisy Mid360 depth image.
+        self.observations.proprioception.enable_corruption = False
+        self.observations.mapScans.enable_corruption = False
         self.observations.mapScansCritic.enable_corruption = False
         self.observations.privileged.enable_corruption = False
         self.rewards.undesired_contacts_head = None
