@@ -22,7 +22,6 @@ class _TorchStudentAttentionMid360Exporter(torch.nn.Module):
         self.completion = copy.deepcopy(policy.student_completion)
         self.local_encoder = copy.deepcopy(policy.student_local_encoder)
         self.terrain_encoder = copy.deepcopy(policy.student_terrain_encoder)
-        self.map_head = copy.deepcopy(policy.student_map_head)
         self.actor = copy.deepcopy(policy.student_actor)
         self.conf_floor = conf_floor
 
@@ -45,14 +44,7 @@ class _TorchStudentAttentionMid360Exporter(torch.nn.Module):
         local_features = self.local_encoder(grid)
         local_features = local_features * confidence.reshape(batch_size, -1, 1)
         valid = (confidence > self.conf_floor).reshape(batch_size, -1)
-        terrain_features, _ = self.terrain_encoder(
-            local_features,
-            padding_mask=~valid,
-            return_attention=False,
-        )
-        pooled = (terrain_features * valid.unsqueeze(-1).to(terrain_features.dtype)).sum(dim=1)
-        pooled = pooled / valid.sum(dim=1, keepdim=True).clamp_min(1.0).to(pooled.dtype)
-        map_embedding = self.map_head(pooled)
+        map_embedding, _ = self.terrain_encoder(local_features, state_embedding, point_mask=valid)
         return self.actor(torch.cat((state_embedding, map_embedding), dim=-1))
 
 

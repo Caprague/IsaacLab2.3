@@ -198,12 +198,12 @@ mid360_depth_image [B,32,180,4] ──► Mid360ElevationCompletion
 z_grid + 固定(x,y)坐标 ──► [B,11,17,3] ──► TerrainLocalEncoder(grid)
                                       └─ terrain tokens [B,187,64]
 
-terrain tokens ──► MHMiTA（完整 MiTA 统一注意力）
-                                      ├─ 共享 landmark attention
-                                      └─ 局部 top-k 路由 expert attention
-                                      └─ fused tokens [B,187,64]
-
-masked mean pooling ──► map_head MLP(64→64) ──► map_embedding(64)
+terrain tokens ──► SlotMiTAEncoder
+                                      ├─ Slot Encoder 生成 state-conditioned landmarks
+                                      ├─ 共享 landmark keys/values
+                                      └─ 局部 top-k 路由 experts
+                                      └─ 统一 softmax 注意力 + 输出投影
+                                      └─ map_embedding(64)
 
 student action = student actor MLP[512,256,128]([state, map]) ──► [B,12]
 student critic = student critic MLP[512,256,128](特权观测) ──► [B,1]
@@ -230,11 +230,8 @@ flowchart TD
   SW --> GATE["soft gate：token × conf<br/>+ 硬掩码 conf < 0.05"]
   GATE --> D2["TerrainLocalEncoder grid"]
   D2 --> T2["terrain tokens 187×64"]
-  T2 --> MTA["MHMiTA<br/>shared landmarks + local top-k experts"]
-  MTA --> FT["fused tokens 187×64"]
-  FT --> POOL["masked mean pooling"]
-  POOL --> MH["map_head 64→64"]
-  MH --> G2["map_embedding 64"]
+  T2 --> MTA["SlotMiTAEncoder<br/>shared landmarks + local top-k experts<br/>统一 softmax + 输出投影"]
+  MTA --> G2["map_embedding 64"]
   S2 --> F2["concat 128"]
   G2 --> F2
   F2 --> H2["student actor MLP 512→256→128"]
@@ -289,24 +286,24 @@ completion_switch_ema_decay=0.99
 completion_switch_min_hold_iters=100
 ```
 
-### 4.3 学生 MH-MiTA 统一注意力融合
+### 4.3 学生 SlotMiTA 统一注意力融合
 
-文件：`rsl_rl/networks/mh_mita.py`。
+文件：`rsl_rl/networks/slot_mita_encoder.py`。
 
-学生不再使用 SlotMiTA，而是在 `TerrainLocalEncoder` 之后直接使用完整的
-MH-MiTA 统一注意力：
+学生重新使用 `SlotMiTAEncoder`。Slot Encoder 从 LSIO 状态编码生成
+state-conditioned landmark 查询，随后按标准 MiTA 流程输出 map_embedding：
 
 ```text
-shared landmarks：固定数量 landmark 对全部 terrain token 做 masked attention
+shared landmarks：对全部 terrain token 做 masked attention，得到共享 K/V
 local experts：每个 landmark 选择 top-k 地形 token
 state query：路由到少量 local experts
-output：统一融合后的 terrain token [B,187,64]
+final：拼接 [shared K/V, local K/V]
+     → 一次统一 softmax 注意力
+     → 输出投影
 ```
 
-随后做 masked mean pooling，再经 `map_head(64→64)` 得到 map_embedding。
-
-这样学生的 map embedding 是完整 MiTA 的融合结果，同时仍与旧教师导出的 64 维
-MHA map embedding 对齐。
+最终输出不再使用简单线性融合，而是标准 MiTA 的“聚合后 softmax 统一融合 +
+投影”，并与旧教师导出的 64 维 MHA map embedding 对齐。
 
 ### 4.4 蒸馏损失
 
@@ -364,7 +361,7 @@ Stage2（S2 地形，低速前向，宽域随机化，教师 PPO）
 Stage3（S2 地形，全向运动，教师 PPO）
    │ Stage3 teacher checkpoint
    ▼
-Stage4（Mid360 深度图 → 高程补全 + LSIO + MH-MiTA 学生蒸馏）
+Stage4（Mid360 深度图 → 高程补全 + LSIO + SlotMiTA 学生蒸馏）
    ├─ 加载并冻结 Stage3 教师
    ├─ 学生驱动全部环境
    ├─ PPO + 动作/状态/map 三点对齐 + 补全监督
@@ -412,10 +409,8 @@ Stage4（Mid360 深度图 → 高程补全 + LSIO + MH-MiTA 学生蒸馏）
 
 - 教师 Stage1/2/3：旧 `ActorCriticAttention` 的 MHA 注意力直接表示
   `state_embedding` 在 187 个地形 token 上的关注分布，写回 `base_map_scanner`。
-- Stage4 学生：MH-MiTA 的融合注意力会沿 key 维聚合为 `[B,H,1,P]`，继续写回
-  `base_map_scanner`。当前版本为兼容旧接口先做聚合；后续可扩展
-  `return_attention_parts=True`，分别返回共享 landmark 注意力和局部 top-k 路由
-  注意力，以同时观察“全局地形”和“局部落脚点”。
+- Stage4 学生：`SlotMiTAEncoder` 返回的局部路由注意力被 scatter 回
+  `base_map_scanner`，形状为 `[B,H,1,P]`，兼容既有 `_set_vis_attention` 接口。
 - 补全网络置信度表示高程预测可信度，body mask 表示自遮挡像素；两者在 Play
   时可进一步可视化为感知不确定性来源。
 
@@ -432,7 +427,7 @@ Stage4（Mid360 深度图 → 高程补全 + LSIO + MH-MiTA 学生蒸馏）
 | `rsl_rl/modules/actor_critic_attention.py` | 旧教师网络与状态/地图编码导出 |
 | `rsl_rl/networks/terrain_local_encoder.py` | 学生 grid 地形局部编码器 |
 | `rsl_rl/networks/lsio_encoder.py` | 学生 20 帧本体 LSIO 编码器 |
-| `rsl_rl/networks/mh_mita.py` | 学生完整 MiTA 统一注意力融合 |
+| `rsl_rl/networks/slot_mita_encoder.py` | 学生 SlotMiTA 统一注意力融合 |
 | `rsl_rl/networks/mid360_elevation_completion.py` | 深度图 → 2.5D 高程补全网络 |
 | `rsl_rl/modules/student_attention_mid360.py` | 学生策略 |
 | `rsl_rl/algorithms/attention_distillation.py` | PPO + 动作/状态/map/补全蒸馏 |

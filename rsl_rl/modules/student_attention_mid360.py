@@ -14,9 +14,9 @@ from torch.distributions import Normal
 
 from rsl_rl.networks import (
     LSIOEncoder,
-    MHMiTA,
     MLP,
     Mid360ElevationCompletion,
+    SlotMiTAEncoder,
     TerrainLocalEncoder,
 )
 from rsl_rl.modules.actor_critic_attention import ActorCriticAttention
@@ -142,18 +142,16 @@ class StudentAttentionAME2(nn.Module):
             use_fusion=terrain_use_fusion,
             activation=activation,
         )
-        self.student_terrain_encoder = MHMiTA(
-            dim=mha_embed_dim,
+        self.student_terrain_encoder = SlotMiTAEncoder(
+            token_dim=mha_embed_dim,
+            state_dim=state_embedding_dim,
+            map_dim=map_embedding_dim,
             num_heads=slot_num_heads,
-            num_landmarks=slot_num_slots,
+            num_slots=slot_num_slots,
             top_k=slot_top_k,
-            routed_experts=slot_routed_slots,
-            attention_dropout=slot_dropout,
-        )
-        self.student_map_head = MLP(
-            input_dim=mha_embed_dim,
-            output_dim=map_embedding_dim,
-            hidden_dims=(mha_embed_dim,),
+            routed_slots=slot_routed_slots,
+            slot_layers=slot_layers,
+            dropout=slot_dropout,
             activation=activation,
         )
         self.student_actor = MLP(
@@ -265,18 +263,7 @@ class StudentAttentionAME2(nn.Module):
             local_features = local_features * confidence.reshape(grid.shape[0], -1, 1)
             valid = (confidence > self.completion_conf_floor).reshape(grid.shape[0], -1)
 
-        terrain_features, attention = self.student_terrain_encoder(
-            local_features,
-            padding_mask=~valid,
-            return_attention=True,
-        )
-        pooled = (terrain_features * valid.unsqueeze(-1).to(terrain_features.dtype)).sum(dim=1)
-        pooled = pooled / valid.sum(dim=1, keepdim=True).clamp_min(1.0).to(pooled.dtype)
-        map_embedding = self.student_map_head(pooled)
-        # Reduce full MiTA per-query attention to one per-token importance map so the
-        # existing visualization code keeps its [B, H, 1, P] interface.
-        if attention is not None:
-            attention = attention.mean(dim=-1).unsqueeze(2)
+        map_embedding, attention = self.student_terrain_encoder(local_features, state_embedding, point_mask=valid)
         self._last_map_embedding = map_embedding
         self._last_attention = attention
         return state_embedding, map_embedding, attention
@@ -404,7 +391,6 @@ class StudentAttentionAME2(nn.Module):
                 ("completion", self.student_completion),
                 ("local_encoder", self.student_local_encoder),
                 ("terrain_encoder", self.student_terrain_encoder),
-                ("map_head", self.student_map_head),
                 ("actor", self.student_actor),
                 ("critic", self.student_critic),
             ):

@@ -5,18 +5,18 @@
 
 """Slot-based Cross-MiTA terrain encoder.
 
-This module replaces the AME-2 ``global feature + local feature`` construction
-with a cross-attention MiTA whose landmark queries are produced by a Slot
-Encoder conditioned on the (state + command) embedding.
+This module uses a Slot Encoder conditioned on the (state + command) embedding
+to produce MiTA landmark queries, and then applies standard MiTA unified
+attention over the shared landmark and routed local experts.
 
 * The slots play the role of MiTA landmark queries: each slot attends to the
   whole terrain to produce a shared (global) value, and selects its own top-k
   local terrain key-value pairs.
 * A single state query routes to a small number of slots and attends over the
   routed local expert key-value pairs, producing the local feature.
-* The global feature is the pooled shared landmark values.  The final map
-  embedding fuses the global and local features, mirroring AME-2's
-  ``[global; local]`` concatenation.
+* Shared landmark keys/values and routed local keys/values are concatenated and
+  consumed by one softmax attention, whose output is then projected to the map
+  embedding.
 
 The previous terrain self-attention ``MHMiTA`` is intentionally not used here:
 this module performs the MiTA routing directly between the state-conditioned
@@ -125,12 +125,8 @@ class SlotMiTAEncoder(nn.Module):
         self.value_proj = nn.Linear(token_dim, token_dim)
         self.attention_dropout = nn.Dropout(dropout)
 
-        # --- Final [global; local] fusion ---
-        self.fuse = nn.Sequential(
-            nn.Linear(2 * token_dim, token_dim),
-            act,
-            nn.Linear(token_dim, map_dim),
-        )
+        # --- Standard MiTA output projection ---
+        self.output_proj = nn.Linear(token_dim, map_dim)
 
     def _encode_slots(self, state_embedding: torch.Tensor) -> torch.Tensor:
         """Encode the state/command embedding into ``[B, m, d]`` slot anchors."""
@@ -224,22 +220,31 @@ class SlotMiTAEncoder(nn.Module):
         local_values = torch.cat(local_values, dim=3)
         local_mask = torch.cat(local_mask, dim=-1)
 
-        # Local feature: the state query attends over the routed local experts.
-        attention_scores = torch.einsum("bhnd,bhned->bhne", query, local_keys) * self.scale
-        attention_weights = _masked_softmax(attention_scores, local_mask, dim=-1)
+        # Standard MiTA unified attention over shared landmark and routed local
+        # experts (see the MiTA reference implementation).
+        shared_keys = anchors.unsqueeze(2)  # [B, H, 1, m, d]
+        shared_values = landmark_values.unsqueeze(2)  # [B, H, 1, m, d]
+        shared_mask = torch.ones(
+            (batch_size, self.num_heads, 1, self.num_slots),
+            dtype=torch.bool,
+            device=tokens.device,
+        )
+
+        unified_keys = torch.cat((shared_keys, local_keys), dim=3)  # [B, H, 1, m+s*k, d]
+        unified_values = torch.cat((shared_values, local_values), dim=3)
+        unified_mask = torch.cat((shared_mask, local_mask), dim=-1)
+
+        attention_scores = torch.einsum("bhnd,bhned->bhne", query, unified_keys) * self.scale
+        attention_weights = _masked_softmax(attention_scores, unified_mask, dim=-1)
         attention_weights = self.attention_dropout(attention_weights)
-        local_out = torch.einsum("bhne,bhned->bhnd", attention_weights, local_values)
-
-        # Global feature: pooled shared landmark values (soft global summary).
-        global_out = landmark_values.mean(dim=2)  # [B, H, hd]
-
-        global_flat = global_out.transpose(1, 2).reshape(batch_size, self.token_dim)
-        local_flat = local_out.squeeze(2).transpose(1, 2).reshape(batch_size, self.token_dim)
-        map_embedding = self.fuse(torch.cat((global_flat, local_flat), dim=-1))
+        unified_out = torch.einsum("bhne,bhned->bhnd", attention_weights, unified_values)
+        map_embedding = self.output_proj(
+            unified_out.squeeze(2).transpose(1, 2).reshape(batch_size, self.token_dim)
+        )
 
         # Interpretable local attention scattered back over terrain tokens.
         scatter_indices = _gather_routed_indices(expert_indices, routed_indices)
-        local_weights = attention_weights
+        local_weights = attention_weights[..., self.num_slots :]
         visual_attention = torch.zeros(
             (batch_size, self.num_heads, 1, num_tokens),
             dtype=attention_weights.dtype,
