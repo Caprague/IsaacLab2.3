@@ -16,6 +16,7 @@ from isaaclab_rl.rsl_rl import (
 class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlAttentionDistillationRunnerCfg):
     num_steps_per_env = 24
     max_iterations = 8001
+    print_interval = 1
     save_interval = 250
     experiment_name = "Go2-Loco-Attention-Walk-Mid360Depth-10Hz"
     teacher_experiment_name = "Go2-Loco-Attention-Walk-Mid360Depth-10Hz"

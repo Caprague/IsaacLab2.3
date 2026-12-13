@@ -666,6 +666,8 @@ class Go2AttentionMid360EnvCfg(ManagerBasedRLEnvCfg):
         else:
             raise ValueError(f"Unknown stage: {self.stage}")
 
+        self._set_debug_visualization(False)
+
         if self.scene.contact_forces is not None:
             self.scene.contact_forces.update_period = self.sim.dt
         if self.scene.base_imu is not None:
@@ -692,6 +694,26 @@ class Go2AttentionMid360EnvCfg(ManagerBasedRLEnvCfg):
             self.scene.terrain.terrain_generator.curriculum = (
                 getattr(self.curriculum, "terrain_levels", None) is not None
             )
+
+    def _set_debug_visualization(self, enabled: bool) -> None:
+        """Toggle command and ray-caster debug visualization."""
+        self.commands.base_velocity.debug_vis = enabled
+        for sensor_name in (
+            "base_height_scanner",
+            "FL_foot_height_scanner",
+            "FR_foot_height_scanner",
+            "RL_foot_height_scanner",
+            "RR_foot_height_scanner",
+            "base_map_scanner",
+            "FL_foot_edge_detecter",
+            "FR_foot_edge_detecter",
+            "RL_foot_edge_detecter",
+            "RR_foot_edge_detecter",
+            "head_mid360_scanner",
+        ):
+            sensor = getattr(self.scene, sensor_name, None)
+            if sensor is not None:
+                sensor.debug_vis = enabled
 
     def _apply_low_speed_commands(self):
         self.commands.base_velocity.rel_vel_world_envs = 1.0
@@ -965,6 +987,7 @@ class Go2AttentionMid360EnvCfg_Stage3TeacherPlay(Go2AttentionMid360EnvCfg_Stage3
         self.scene.env_spacing = 2.5
         self.episode_length_s = 30.0
         self.events.push_jump = None
+        self._set_debug_visualization(True)
 
 
 class Go2AttentionMid360EnvCfg_Play(Go2AttentionMid360EnvCfg):
@@ -977,3 +1000,4 @@ class Go2AttentionMid360EnvCfg_Play(Go2AttentionMid360EnvCfg):
         self.commands.base_velocity.ranges.lin_vel_x = (0.5, 1.0)
         self.commands.base_velocity.ranges.lin_vel_y = (-0.5, 0.5)
         self.events.push_jump = None
+        self._set_debug_visualization(True)
