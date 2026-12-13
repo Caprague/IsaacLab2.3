@@ -173,9 +173,9 @@ class StudentAttentionAME2(nn.Module):
         )
 
         # Fixed, teacher-identical Cartesian coordinates for the assembled grid.
-        # The teacher map scanner now carries a +0.4 m forward offset and x/y are
-        # scaled by 2.0, so the normalized x range becomes [-0.8, 2.4].
-        x2 = torch.linspace(-0.8, 2.4, scan_size_x)
+        # The teacher map scanner is robot-centered again, and raw x/y are
+        # scaled by 2.0 before clipping.
+        x2 = torch.linspace(-1.6, 1.6, scan_size_x)
         y2 = torch.linspace(-1.0, 1.0, scan_size_y)
         grid_y2, grid_x2 = torch.meshgrid(y2, x2, indexing="ij")
         self.register_buffer("grid_x2", grid_x2)

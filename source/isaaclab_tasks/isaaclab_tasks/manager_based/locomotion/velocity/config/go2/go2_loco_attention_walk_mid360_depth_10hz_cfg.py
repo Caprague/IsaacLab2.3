@@ -7,18 +7,15 @@
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 from isaaclab.assets import ArticulationCfg
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
-from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.markers.config import RAY_CASTER_ATTENTION_MARKER_CFG
-from isaaclab.sensors import RayCasterColorCfg, RayCasterLidarCfg, patterns
+from isaaclab.sensors import RayCasterLidarCfg, patterns
 from isaaclab.terrains.config.rough import ATTENTION_WALK_TERRAINS_S1_CFG, ATTENTION_WALK_TERRAINS_S2_CFG
 from isaaclab.utils import configclass
 from isaaclab.utils.noise import NoiseModelWithAdditiveBiasCfg
@@ -33,46 +30,7 @@ from .go2_loco_attention_walk_cfg import (
     Go2LocomotionSkillEnvCfg as _OldGo2LocomotionSkillEnvCfg,
     MySceneCfg as _OldSceneCfg,
     ObservationsCfg as _OldObservationsCfg,
-    RewardsCfg as _OldRewardsCfg,
 )
-
-
-def _forward_map_scan_3d(
-    env,
-    sensor_cfg: SceneEntityCfg,
-    z_scale: float = 2.0,
-    xy_scale: float = 2.0,
-    z_offset: float = 0.0,
-) -> torch.Tensor:
-    """Return the teacher elevation scan with a forward-shifted x axis.
-
-    The grid size and resolution are inherited from the base scene, while the
-    sensor offset adds +0.4 m along the robot x axis.  The coordinates returned
-    here include that forward offset, so the encoder receives more forward
-    terrain without changing the number of scan points.
-    """
-    sensor = env.scene.sensors[sensor_cfg.name]
-    resolution = sensor.cfg.pattern_cfg.resolution
-    size = sensor.cfg.pattern_cfg.size
-    x_shift = float(sensor.cfg.offset.pos[0])
-
-    x = (
-        torch.arange(start=-size[0] / 2, end=size[0] / 2 + 1.0e-9, step=resolution, device=env.device)
-        + x_shift
-    ) * xy_scale
-    y = torch.arange(
-        start=-size[1] / 2, end=size[1] / 2 + 1.0e-9, step=resolution, device=env.device
-    ) * xy_scale
-    grid_x, grid_y = torch.meshgrid(x, y, indexing="xy")
-
-    height_x = grid_x.reshape(1, -1, 1).repeat(env.num_envs, 1, 1)
-    height_y = grid_y.reshape(1, -1, 1).repeat(env.num_envs, 1, 1)
-    height_z = (
-        sensor.data.pos_w[:, 2].unsqueeze(1) - sensor.data.ray_hits_w[..., 2] - z_offset
-    ).unsqueeze(-1) * z_scale
-
-    height_3d = torch.cat((height_x, height_y, height_z), dim=-1).reshape(env.num_envs, -1)
-    return height_3d
 
 
 def _mid360_ray_points(env, sensor_cfg: SceneEntityCfg):
@@ -133,42 +91,12 @@ class Mid360SceneCfg(_OldSceneCfg):
     """Scene with the repaired Mid360 Go2 and an optional raw LiDAR."""
 
     robot: ArticulationCfg = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
-    base_map_scanner: RayCasterColorCfg = RayCasterColorCfg(
-        prim_path="{ENV_REGEX_NS}/Robot/base",
-        offset=RayCasterColorCfg.OffsetCfg(pos=(0.4, 0.0, 20.0)),
-        max_distance=100.0,
-        ray_alignment="yaw",
-        pattern_cfg=patterns.GridPatternCfg(resolution=0.1, size=(1.6, 1.0)),
-        debug_vis=True,
-        mesh_prim_paths=["/World/ground"],
-    )
     head_mid360_scanner: RayCasterLidarCfg | None = None
 
 
 @configclass
 class Mid360ObservationsCfg(_OldObservationsCfg):
     """Teacher observations plus the Stage4 student raw-point groups."""
-
-    @configclass
-    class MapScans(ObsGroup):
-        height_scan_3d = ObsTerm(
-            func=_forward_map_scan_3d,
-            params={"sensor_cfg": SceneEntityCfg("base_map_scanner")},
-            scale=1.0,
-            clip=(-2.5, 2.5),
-            noise=NoiseModelWithAdditiveBiasCfg(
-                noise_cfg=Unoise(operation="add", n_min=-0.015, n_max=0.015),
-                bias_noise_cfg=Unoise(operation="abs", n_min=-0.01, n_max=0.01),
-                sample_bias_per_component=False,
-            ),
-        )
-
-        def __post_init__(self):
-            self.enable_corruption = True
-            self.concatenate_terms = True
-            self.history_length = 1
-
-    mapScans: MapScans = MapScans()
 
     @configclass
     class ProprioceptionNoised(ObsGroup):
@@ -275,49 +203,6 @@ class Mid360EventCfg(_OldEventCfg):
 
 
 @configclass
-class Mid360RewardsCfg(_OldRewardsCfg):
-    """Rewards for the independent Mid360 attention pipeline.
-
-    This keeps the base Attention Walk rewards untouched and only overrides the
-    gait, swing, height, and orientation terms that require Mid360-specific
-    tuning.
-    """
-
-    gallop_gait = RewTerm(
-        func=mdp.gallop_gait_v3,
-        weight=1.2,
-        params={
-            "command_name": "base_velocity",
-            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
-            "asset_cfg": SceneEntityCfg("robot"),
-            "force_threshold": 5.0,
-            "sync_std": math.sqrt(0.4),
-            "target_contact_duration": 0.16,
-            "duration_std": math.sqrt(0.08),
-            "v_min": 0.45,
-            "v_scale": 0.15,
-            "flight_bonus": 1.0,
-        },
-    )
-    feet_air_time = RewTerm(
-        func=mdp.feet_air_time,
-        weight=1.0,
-        params={
-            "command_name": "base_velocity",
-            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
-            "threshold": 0.06,
-        },
-    )
-    base_height_l2 = RewTerm(
-        func=mdp.base_height_to_feet_range_l1,
-        weight=-1.5,
-        params={"height_gap_target": 0.33, "diff_range": 0.05, "asset_cfg": SceneEntityCfg("robot", body_names="base")},
-    )
-    action_rate_l2 = RewTerm(func=mdp.action_rate_l2_limit, weight=-0.003)
-    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-0.2)
-
-
-@configclass
 class Go2AttentionMid360EnvCfg(_OldGo2LocomotionSkillEnvCfg):
     """Attention-Mid360Depth-10Hz environment with explicit training stages."""
 
@@ -326,7 +211,6 @@ class Go2AttentionMid360EnvCfg(_OldGo2LocomotionSkillEnvCfg):
     scene: Mid360SceneCfg = Mid360SceneCfg(num_envs=16, env_spacing=2.5)
     observations: Mid360ObservationsCfg = Mid360ObservationsCfg()
     events: Mid360EventCfg = Mid360EventCfg()
-    rewards: Mid360RewardsCfg = Mid360RewardsCfg()
 
     def __post_init__(self):
         self.scene.robot = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
@@ -338,12 +222,22 @@ class Go2AttentionMid360EnvCfg(_OldGo2LocomotionSkillEnvCfg):
         self.sim.physics_material = self.scene.terrain.physics_material
         self.sim.physx.gpu_max_rigid_patch_count = 20 * 2**17
 
-        # Teacher observations are always noiseless privileged observations.
-        self.observations.proprioception.enable_corruption = False
-        self.observations.mapScans.enable_corruption = False
+        # Follow the old Attention Walk observation schedule: Stage1 is noiseless
+        # for bootstrapping, Stage2/3 enable sensor corruption, and Stage4 keeps
+        # teacher observations clean for distillation.
+        if self.stage in ("stage2", "stage3"):
+            self.observations.proprioception.enable_corruption = True
+            self.observations.mapScans.enable_corruption = True
+        else:
+            self.observations.proprioception.enable_corruption = False
+            self.observations.mapScans.enable_corruption = False
         self.observations.mapScansCritic.enable_corruption = False
         self.observations.privileged.enable_corruption = False
         self.rewards.undesired_contacts_head = None
+        if self.stage == "stage1":
+            self.rewards.base_acc_l2 = None
+            self.rewards.flat_orientation_l2 = None
+            self.rewards.ang_vel_y_l2 = None
 
         if self.stage == "stage1":
             self._apply_stage1_config()

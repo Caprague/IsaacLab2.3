@@ -26,7 +26,7 @@ class _TorchStudentAttentionMid360Exporter(torch.nn.Module):
         self.actor = copy.deepcopy(policy.student_actor)
         self.conf_floor = conf_floor
 
-        x2 = torch.linspace(-0.8, 2.4, policy.scan_size_x)
+        x2 = torch.linspace(-1.6, 1.6, policy.scan_size_x)
         y2 = torch.linspace(-1.0, 1.0, policy.scan_size_y)
         grid_y2, grid_x2 = torch.meshgrid(y2, x2, indexing="ij")
         self.register_buffer("grid_x2", grid_x2)
