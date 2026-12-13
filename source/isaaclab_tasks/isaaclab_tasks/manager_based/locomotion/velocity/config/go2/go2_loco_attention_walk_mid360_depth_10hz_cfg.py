@@ -3,106 +3,380 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Independent Go2 attention pipeline with Mid360 raw-point student input."""
+"""Self-contained Go2 Mid360 attention environment configuration."""
 
 from __future__ import annotations
 
+import math
+
 import torch
 
-from isaaclab.assets import ArticulationCfg
+import isaaclab.sim as sim_utils
+from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+from isaaclab.envs import ManagerBasedRLEnvCfg
+from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
+from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.markers.config import RAY_CASTER_ATTENTION_MARKER_CFG
-from isaaclab.sensors import RayCasterLidarCfg, patterns
+from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.sensors import (
+    ContactSensorCfg,
+    ImuCfg,
+    patterns,
+    RayCasterCfg,
+    RayCasterColorCfg,
+    RayCasterLidarCfg,
+)
+from isaaclab.terrains import TerrainImporterCfg
 from isaaclab.terrains.config.rough import ATTENTION_WALK_TERRAINS_S1_CFG, ATTENTION_WALK_TERRAINS_S2_CFG
 from isaaclab.utils import configclass
-from isaaclab.utils.noise import NoiseModelWithAdditiveBiasCfg
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
+from isaaclab.utils.noise import NoiseModelWithAdditiveBiasCfg
 
 from isaaclab_assets.robots.unitree import UNITREE_GO2_MID360_CFG
 
 import isaaclab_tasks.manager_based.locomotion.velocity.mdp as mdp
 
-from .go2_loco_attention_walk_cfg import (
-    EventCfg as _OldEventCfg,
-    Go2LocomotionSkillEnvCfg as _OldGo2LocomotionSkillEnvCfg,
-    MySceneCfg as _OldSceneCfg,
-    ObservationsCfg as _OldObservationsCfg,
-)
-
 
 def _mid360_ray_points(env, sensor_cfg: SceneEntityCfg):
     """Return raw Mid360 ray hits in the robot base frame."""
-    sensor = env.scene.sensors[sensor_cfg.name]
-    return sensor.data.ray_hits_b
+    return env.scene.sensors[sensor_cfg.name].data.ray_hits_b
 
 
 def _mid360_ray_points_mask(env, sensor_cfg: SceneEntityCfg):
     """Return the valid mask for Mid360 ray hits."""
-    sensor = env.scene.sensors[sensor_cfg.name]
-    return sensor.data.ray_hits_mask
+    return env.scene.sensors[sensor_cfg.name].data.ray_hits_mask
 
 
 def _mid360_depth_image_4ch(env, sensor_cfg: SceneEntityCfg):
-    """Return the Mid360 hits as a structured 4-channel depth image.
-
-    Channels are ``(x, y, z, valid)`` in the robot base frame, with x/y/z
-    normalized by the scanner's ``max_distance`` and valid being the per-ray
-    hit mask.  The output layout is ``[B, 32, 180, 4]`` (elevation x azimuth).
-    """
+    """Build a structured 4-channel Mid360 depth image in base frame."""
     sensor = env.scene.sensors[sensor_cfg.name]
-    points_b = sensor.data.ray_hits_b
-    mask = sensor.data.ray_hits_mask
     num_envs = env.num_envs
     width = sensor.cfg.pattern_cfg.width
     height = sensor.cfg.pattern_cfg.height
 
-    # The Mid360GridPatternCfg flattens rays azimuth-major (azimuth outer loop,
-    # elevation inner loop).  Rebuild [B, width, height, ...] and transpose.
-    pts = points_b.view(num_envs, width, height, 3).transpose(1, 2)
+    points_b = sensor.data.ray_hits_b
+    mask = sensor.data.ray_hits_mask
+    points = points_b.view(num_envs, width, height, 3).transpose(1, 2)
     valid = mask.view(num_envs, width, height).transpose(1, 2).unsqueeze(-1)
-    scale = sensor.cfg.max_distance
-    pts = (pts / scale).clamp(-1.0, 1.0)
-    return torch.cat((pts, valid.float()), dim=-1)
+    points = (points / sensor.cfg.max_distance).clamp(-1.0, 1.0)
+    return torch.cat((points, valid.float()), dim=-1)
 
 
 def _mid360_body_mask_label(env, sensor_cfg: SceneEntityCfg):
-    """Return a per-pixel self-occlusion label ``[B, 32, 180]``.
-
-    The label is derived from the ray-caster's per-ray mesh id: mesh id 0 is
-    the terrain (first entry of ``mesh_prim_paths``) and all other ids are the
-    robot's own links.  Values are 1 for self-body hits and 0 otherwise.
-    """
+    """Return a per-pixel self-occlusion label ``[B, 32, 180]``."""
     sensor = env.scene.sensors[sensor_cfg.name]
-    mesh_ids = sensor.data.ray_mesh_ids
-    mask = sensor.data.ray_hits_mask
     num_envs = env.num_envs
     width = sensor.cfg.pattern_cfg.width
     height = sensor.cfg.pattern_cfg.height
 
+    mesh_ids = sensor.data.ray_mesh_ids
+    mask = sensor.data.ray_hits_mask
     body = (mesh_ids != 0) & mask
     return body.view(num_envs, width, height).transpose(1, 2).float()
 
 
 @configclass
-class Mid360SceneCfg(_OldSceneCfg):
-    """Scene with the repaired Mid360 Go2 and an optional raw LiDAR."""
+class Mid360SceneCfg(InteractiveSceneCfg):
+    """Scene with terrain, a repaired Mid360 Go2, and Mid360 sensors."""
 
+    terrain = TerrainImporterCfg(
+        prim_path="/World/ground",
+        terrain_type="generator",
+        terrain_generator=ATTENTION_WALK_TERRAINS_S2_CFG,
+        max_init_terrain_level=5,
+        collision_group=-1,
+        physics_material=sim_utils.RigidBodyMaterialCfg(
+            friction_combine_mode="multiply",
+            restitution_combine_mode="multiply",
+            static_friction=1.0,
+            dynamic_friction=1.0,
+        ),
+        visual_material=sim_utils.MdlFileCfg(
+            mdl_path=f"{ISAACLAB_NUCLEUS_DIR}/Materials/TilesMarbleSpiderWhiteBrickBondHoned/TilesMarbleSpiderWhiteBrickBondHoned.mdl",
+            project_uvw=True,
+            texture_scale=(0.25, 0.25),
+        ),
+        debug_vis=False,
+    )
     robot: ArticulationCfg = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+
+    contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True)
+    base_imu = ImuCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/base",
+        offset=ImuCfg.OffsetCfg(pos=(-0.02557, 0.0, 0.04232)),
+        debug_vis=False,
+    )
+    base_height_scanner = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/base",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.SingleRayPatternCfg(direction=(0.0, 0.0, -1.0)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    FL_foot_height_scanner = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/FL_foot",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.SingleRayPatternCfg(direction=(0.0, 0.0, -1.0)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    FR_foot_height_scanner = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/FR_foot",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.SingleRayPatternCfg(direction=(0.0, 0.0, -1.0)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    RL_foot_height_scanner = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/RL_foot",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.SingleRayPatternCfg(direction=(0.0, 0.0, -1.0)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    RR_foot_height_scanner = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/RR_foot",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.SingleRayPatternCfg(direction=(0.0, 0.0, -1.0)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    base_map_scanner = RayCasterColorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/base",
+        offset=RayCasterColorCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.GridPatternCfg(resolution=0.1, size=(1.6, 1.0)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    FL_foot_edge_detecter = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/FL_foot",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.GridPatternCfg(resolution=0.035, size=(0.07, 0.07)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    FR_foot_edge_detecter = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/FR_foot",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.GridPatternCfg(resolution=0.035, size=(0.07, 0.07)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    RL_foot_edge_detecter = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/RL_foot",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.GridPatternCfg(resolution=0.035, size=(0.07, 0.07)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    RR_foot_edge_detecter = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/RR_foot",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+        max_distance=100.0,
+        ray_alignment="yaw",
+        pattern_cfg=patterns.GridPatternCfg(resolution=0.035, size=(0.07, 0.07)),
+        debug_vis=True,
+        mesh_prim_paths=["/World/ground"],
+    )
+    sky_light = AssetBaseCfg(
+        prim_path="/World/skyLight",
+        spawn=sim_utils.DomeLightCfg(
+            intensity=750.0,
+            texture_file=f"{ISAAC_NUCLEUS_DIR}/Materials/Textures/Skies/PolyHaven/kloofendal_43d_clear_puresky_4k.hdr",
+        ),
+    )
     head_mid360_scanner: RayCasterLidarCfg | None = None
 
 
 @configclass
-class Mid360ObservationsCfg(_OldObservationsCfg):
-    """Teacher observations plus the Stage4 student raw-point groups."""
+class Mid360CommandsCfg:
+    """Command specifications for the MDP."""
+
+    base_velocity = mdp.UniformVelocityCommandCfgUser(
+        asset_name="robot",
+        resampling_time_range=(10.0, 20.0),
+        rel_standing_envs=0.05,
+        rel_vel_world_envs=1.0,
+        heading_control_stiffness=0.5,
+        debug_vis=True,
+        ranges=mdp.UniformVelocityCommandCfgUser.Ranges(
+            lin_vel_x=(-1.0, 1.0),
+            lin_vel_y=(-1.0, 1.0),
+            ang_vel_z=(-0.5, 0.5),
+            heading=(-0.0, 0.0),
+        ),
+    )
+
+
+@configclass
+class Mid360ActionsCfg:
+    """Action specifications for the MDP."""
+
+    joint_pos = mdp.JointPositionActionCfg(
+        asset_name="robot",
+        joint_names=[".*"],
+        scale={
+            ".*_hip_joint": 0.125,
+            ".*_thigh_joint": 0.25,
+            ".*_calf_joint": 0.25,
+        },
+        use_default_offset=True,
+        clip={".*": (-5.0, 5.0)},
+    )
+
+
+@configclass
+class Mid360ObservationsCfg:
+    """Teacher and Stage4 student observations."""
+
+    @configclass
+    class Proprioception(ObsGroup):
+        velocity_commands = ObsTerm(
+            func=mdp.generated_commands,
+            scale=2.0,
+            clip=(-5.0, 5.0),
+            params={"command_name": "base_velocity"},
+        )
+        imu_ang_vel = ObsTerm(
+            func=mdp.imu_ang_vel,
+            params={"asset_cfg": SceneEntityCfg("base_imu")},
+            scale=0.25,
+            clip=(-100.0, 100.0),
+            noise=Unoise(n_min=-0.2, n_max=0.2),
+        )
+        projected_gravity = ObsTerm(
+            func=mdp.projected_gravity,
+            scale=2.0,
+            clip=(-1.0, 1.0),
+            noise=Unoise(n_min=-0.05, n_max=0.05),
+        )
+        joint_pos_rel = ObsTerm(
+            func=mdp.joint_pos_rel,
+            scale=2.0,
+            clip=(-5.0, 5.0),
+            noise=NoiseModelWithAdditiveBiasCfg(
+                noise_cfg=Unoise(operation="add", n_min=-0.005, n_max=0.005),
+                bias_noise_cfg=Unoise(operation="abs", n_min=-0.005, n_max=0.005),
+                sample_bias_per_component=True,
+            ),
+        )
+        joint_vel_rel = ObsTerm(
+            func=mdp.joint_vel_rel,
+            scale=0.1,
+            clip=(-100.0, 100.0),
+            noise=Unoise(n_min=-1.5, n_max=1.5),
+        )
+        actions = ObsTerm(func=mdp.last_action, scale=2.0, clip=(-5.0, 5.0))
+
+        def __post_init__(self):
+            self.enable_corruption = True
+            self.concatenate_terms = True
+            self.history_length = 3
+
+    @configclass
+    class MapScans(ObsGroup):
+        height_scan_3d = ObsTerm(
+            func=mdp.height_scan_3d,
+            params={"sensor_cfg": SceneEntityCfg("base_map_scanner"), "offset": 0.0},
+            scale=2.0,
+            clip=(-1.5, 1.5),
+            noise=NoiseModelWithAdditiveBiasCfg(
+                noise_cfg=Unoise(operation="add", n_min=-0.015, n_max=0.015),
+                bias_noise_cfg=Unoise(operation="abs", n_min=-0.01, n_max=0.01),
+                sample_bias_per_component=False,
+            ),
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = True
+            self.concatenate_terms = True
+            self.history_length = 1
+
+    @configclass
+    class MapScansCritic(ObsGroup):
+        height_scan = ObsTerm(
+            func=mdp.height_scan,
+            params={"sensor_cfg": SceneEntityCfg("base_map_scanner"), "offset": 0.0},
+            scale=2.0,
+            clip=(-1.5, 1.5),
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+            self.history_length = 1
+
+    @configclass
+    class Privileged(ObsGroup):
+        base_lin_vel = ObsTerm(func=mdp.base_lin_vel, scale=2.0, clip=(-10.0, 10.0))
+        feet_distance = ObsTerm(func=mdp.feet_distance, scale=20.0, clip=(-0.5, 0.5))
+        feet_contact_mask = ObsTerm(
+            func=mdp.feet_contact_mask,
+            scale=2.0,
+            clip=(-1.0, 1.0),
+            params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"), "threshold": 2.0},
+        )
+        FL_foot_height = ObsTerm(
+            func=mdp.height_scan,
+            params={"sensor_cfg": SceneEntityCfg("FL_foot_height_scanner"), "offset": 0.0},
+            scale=10.0,
+            clip=(-0.0, 0.5),
+        )
+        FR_foot_height = ObsTerm(
+            func=mdp.height_scan,
+            params={"sensor_cfg": SceneEntityCfg("FR_foot_height_scanner"), "offset": 0.0},
+            scale=10.0,
+            clip=(-0.0, 0.5),
+        )
+        RL_foot_height = ObsTerm(
+            func=mdp.height_scan,
+            params={"sensor_cfg": SceneEntityCfg("RL_foot_height_scanner"), "offset": 0.0},
+            scale=10.0,
+            clip=(-0.0, 0.5),
+        )
+        RR_foot_height = ObsTerm(
+            func=mdp.height_scan,
+            params={"sensor_cfg": SceneEntityCfg("RR_foot_height_scanner"), "offset": 0.0},
+            scale=10.0,
+            clip=(-0.0, 0.5),
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+            self.history_length = 3
 
     @configclass
     class ProprioceptionNoised(ObsGroup):
         velocity_commands = ObsTerm(
-            func=mdp.generated_commands, scale=2.0, clip=(-5.0, 5.0), params={"command_name": "base_velocity"}
+            func=mdp.generated_commands,
+            scale=2.0,
+            clip=(-5.0, 5.0),
+            params={"command_name": "base_velocity"},
         )
         imu_ang_vel = ObsTerm(
             func=mdp.imu_ang_vel,
@@ -143,10 +417,7 @@ class Mid360ObservationsCfg(_OldObservationsCfg):
 
     @configclass
     class Mid360Points(ObsGroup):
-        points = ObsTerm(
-            func=_mid360_ray_points,
-            params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")},
-        )
+        points = ObsTerm(func=_mid360_ray_points, params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")})
 
         def __post_init__(self):
             self.enable_corruption = False
@@ -155,10 +426,7 @@ class Mid360ObservationsCfg(_OldObservationsCfg):
 
     @configclass
     class Mid360PointsMask(ObsGroup):
-        mask = ObsTerm(
-            func=_mid360_ray_points_mask,
-            params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")},
-        )
+        mask = ObsTerm(func=_mid360_ray_points_mask, params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")})
 
         def __post_init__(self):
             self.enable_corruption = False
@@ -167,10 +435,7 @@ class Mid360ObservationsCfg(_OldObservationsCfg):
 
     @configclass
     class Mid360DepthImage(ObsGroup):
-        depth = ObsTerm(
-            func=_mid360_depth_image_4ch,
-            params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")},
-        )
+        depth = ObsTerm(func=_mid360_depth_image_4ch, params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")})
 
         def __post_init__(self):
             self.enable_corruption = False
@@ -179,16 +444,17 @@ class Mid360ObservationsCfg(_OldObservationsCfg):
 
     @configclass
     class Mid360BodyLabel(ObsGroup):
-        body = ObsTerm(
-            func=_mid360_body_mask_label,
-            params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")},
-        )
+        body = ObsTerm(func=_mid360_body_mask_label, params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner")})
 
         def __post_init__(self):
             self.enable_corruption = False
             self.concatenate_terms = True
             self.history_length = 0
 
+    proprioception: Proprioception = Proprioception()
+    mapScans: MapScans = MapScans()
+    mapScansCritic: MapScansCritic = MapScansCritic()
+    privileged: Privileged = Privileged()
     proprioception_noised: ProprioceptionNoised | None = None
     mid360_points: Mid360Points | None = None
     mid360_points_mask: Mid360PointsMask | None = None
@@ -197,21 +463,153 @@ class Mid360ObservationsCfg(_OldObservationsCfg):
 
 
 @configclass
-class Mid360EventCfg(_OldEventCfg):
-    """Teacher domain-randomization events plus Stage1/2 push-jump."""
+class Mid360EventCfg:
+    """Domain-randomization events used by the four training stages."""
 
+    physics_material: EventTerm | None = None
+    root_state_random: EventTerm | None = None
+    reset_joints_by_scale: EventTerm | None = None
+    robot_joint_stiffness_and_damping: EventTerm | None = None
+    mul_hip_mass: EventTerm | None = None
+    mul_thigh_mass: EventTerm | None = None
+    mul_calf_mass: EventTerm | None = None
+    add_base_mass: EventTerm | None = None
+    random_base_com: EventTerm | None = None
     push_jump: EventTerm | None = None
 
 
 @configclass
-class Go2AttentionMid360EnvCfg(_OldGo2LocomotionSkillEnvCfg):
+class Mid360RewardsCfg:
+    """Reward terms for the MDP."""
+
+    track_lin_vel_xy_exp = RewTerm(
+        func=mdp.track_lin_vel_xy_exp,
+        weight=4.0,
+        params={"command_name": "base_velocity", "std": math.sqrt(1.0)},
+    )
+    track_ang_vel_z_exp = RewTerm(
+        func=mdp.track_ang_vel_z_exp,
+        weight=2.0,
+        params={"command_name": "base_velocity", "std": math.sqrt(0.5)},
+    )
+    gallop_gait = RewTerm(
+        func=mdp.gallop_gait_v2,
+        weight=1.2,
+        params={
+            "command_name": "base_velocity",
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
+            "force_threshold": 5.0,
+            "sync_std": math.sqrt(0.4),
+            "target_contact_duration": 0.3,
+            "duration_std": math.sqrt(0.5),
+        },
+    )
+    termination_penalty = RewTerm(func=mdp.is_terminated, weight=-100.0)
+    base_height_l2 = RewTerm(
+        func=mdp.base_height_to_feet_range_l1,
+        weight=-3.0,
+        params={"height_gap_target": 0.33, "diff_range": 0.05, "asset_cfg": SceneEntityCfg("robot", body_names="base")},
+    )
+    default_stand_pos = RewTerm(
+        func=mdp.default_stand_pose,
+        weight=-1.0,
+        params={"command_name": "base_velocity", "asset_cfg": SceneEntityCfg("robot")},
+    )
+    hip_pos_fb_limits = RewTerm(
+        func=mdp.hip_joint_pos_fb_limits,
+        weight=-1.5,
+        params={"command_name": "base_velocity", "hip_limit_pos": -0.25, "asset_cfg": SceneEntityCfg("robot")},
+    )
+    stand_still_vel = RewTerm(func=mdp.stand_still_vel, weight=-0.025, params={"command_name": "base_velocity"})
+    joint_torques_l2 = RewTerm(func=mdp.joint_torques_l2, weight=-2.0e-5)
+    joint_acc_l2 = RewTerm(func=mdp.joint_acc_l2, weight=-2.0e-7)
+    action_rate_l2 = RewTerm(func=mdp.action_rate_l2_limit, weight=-0.005)
+    dof_pos_limits = RewTerm(func=mdp.joint_pos_limits, weight=-0.05)
+    feet_slide = RewTerm(
+        func=mdp.feet_slide,
+        weight=-0.15,
+        params={
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
+            "asset_cfg": SceneEntityCfg("robot", body_names=".*_foot"),
+        },
+    )
+    contact_force_penalty = RewTerm(
+        func=mdp.contact_forces,
+        weight=-2.0e-5,
+        params={"threshold": 200.0, "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot")},
+    )
+    undesired_contacts_base = RewTerm(
+        func=mdp.undesired_contacts,
+        weight=-5.0,
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names="base"), "threshold": 30.0},
+    )
+    undesired_contacts_thigh = RewTerm(
+        func=mdp.undesired_contacts,
+        weight=-1.5,
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_thigh"), "threshold": 1.0},
+    )
+    undesired_contacts_calf = RewTerm(
+        func=mdp.undesired_contacts,
+        weight=-1.5,
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_calf"), "threshold": 1.0},
+    )
+    ang_vel_x_l2 = RewTerm(func=mdp.ang_vel_x_l2, weight=-0.1)
+    foot_edge = RewTerm(
+        func=mdp.foot_edge_contact,
+        weight=-1.0,
+        params={
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=".*_foot"),
+            "contact_threshold": 5.0,
+            "FL_foot_edge_detecter": SceneEntityCfg("FL_foot_edge_detecter"),
+            "FR_foot_edge_detecter": SceneEntityCfg("FR_foot_edge_detecter"),
+            "RL_foot_edge_detecter": SceneEntityCfg("RL_foot_edge_detecter"),
+            "RR_foot_edge_detecter": SceneEntityCfg("RR_foot_edge_detecter"),
+            "height_threshold": 0.5,
+            "cnt_threshold": 1,
+        },
+    )
+    feet_self_collision = RewTerm(func=mdp.feet_self_collision, weight=-1.0, params={"collision_distance": 0.05})
+    base_acc_l2 = RewTerm(
+        func=mdp.base_acc_l2,
+        weight=-5e-7,
+        params={"sensor_cfg": SceneEntityCfg("base_imu")},
+    )
+    flat_orientation_l2 = RewTerm(func=mdp.flat_orientation_l2, weight=-0.5)
+    ang_vel_y_l2 = RewTerm(func=mdp.ang_vel_y_l2, weight=-0.01)
+
+
+@configclass
+class Mid360TerminationsCfg:
+    """Termination conditions for the MDP."""
+
+    time_out = DoneTerm(func=mdp.time_out, time_out=True)
+    bad_orientation = DoneTerm(
+        func=mdp.bad_orientation,
+        params={"limit_angle": math.pi * 80.0 / 180.0},
+    )
+
+
+@configclass
+class Mid360CurriculumCfg:
+    """Curriculum terms for the MDP."""
+
+    terrain_levels = CurrTerm(func=mdp.terrain_levels_vel)
+
+
+@configclass
+class Go2AttentionMid360EnvCfg(ManagerBasedRLEnvCfg):
     """Attention-Mid360Depth-10Hz environment with explicit training stages."""
 
     stage: str = "stage1"
 
     scene: Mid360SceneCfg = Mid360SceneCfg(num_envs=16, env_spacing=2.5)
     observations: Mid360ObservationsCfg = Mid360ObservationsCfg()
+    actions: Mid360ActionsCfg = Mid360ActionsCfg()
+    commands: Mid360CommandsCfg = Mid360CommandsCfg()
+    rewards: Mid360RewardsCfg = Mid360RewardsCfg()
+    terminations: Mid360TerminationsCfg = Mid360TerminationsCfg()
     events: Mid360EventCfg = Mid360EventCfg()
+    curriculum: Mid360CurriculumCfg = Mid360CurriculumCfg()
 
     def __post_init__(self):
         self.scene.robot = UNITREE_GO2_MID360_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
@@ -223,29 +621,36 @@ class Go2AttentionMid360EnvCfg(_OldGo2LocomotionSkillEnvCfg):
         self.sim.physics_material = self.scene.terrain.physics_material
         self.sim.physx.gpu_max_rigid_patch_count = 20 * 2**17
 
-        # Teacher observations stay clean for every stage.  Only the Stage4
-        # student sees corrupted proprioception and the noisy Mid360 depth image.
         self.observations.proprioception.enable_corruption = False
         self.observations.mapScans.enable_corruption = False
         self.observations.mapScansCritic.enable_corruption = False
         self.observations.privileged.enable_corruption = False
-        if self.stage == "stage1":
-            self.rewards.undesired_contacts_head = None
-        else:
-            # The repaired Mid360 head is merged into the base body, so a
-            # light base contact is the closest head-collision proxy available.
-            self.rewards.undesired_contacts_head = RewTerm(
-                func=mdp.undesired_contacts,
-                weight=-20.0,
-                params={
-                    "sensor_cfg": SceneEntityCfg("contact_forces", body_names="base"),
-                    "threshold": 1.0,
-                },
-            )
+
         if self.stage == "stage1":
             self.rewards.base_acc_l2 = None
             self.rewards.flat_orientation_l2 = None
             self.rewards.ang_vel_y_l2 = None
+
+        self.events.root_state_random = EventTerm(
+            func=mdp.reset_root_state_uniform,
+            mode="reset",
+            params={
+                "pose_range": {"x": (-0.5, 0.5), "y": (-0.5, 0.5), "yaw": (-math.pi, math.pi)},
+                "velocity_range": {
+                    "x": (-0.25, 0.25),
+                    "y": (-0.25, 0.25),
+                    "z": (-0.2, 0.2),
+                    "roll": (-0.3, 0.3),
+                    "pitch": (-0.3, 0.3),
+                    "yaw": (-0.3, 0.3),
+                },
+            },
+        )
+        self.events.reset_joints_by_scale = EventTerm(
+            func=mdp.reset_joints_by_scale,
+            mode="reset",
+            params={"position_range": (0.7, 1.3), "velocity_range": (0.0, 0.0)},
+        )
 
         if self.stage == "stage1":
             self._apply_stage1_config()
@@ -569,4 +974,3 @@ class Go2AttentionMid360EnvCfg_Play(Go2AttentionMid360EnvCfg):
         self.commands.base_velocity.ranges.lin_vel_x = (0.5, 1.0)
         self.commands.base_velocity.ranges.lin_vel_y = (-0.5, 0.5)
         self.events.push_jump = None
-
