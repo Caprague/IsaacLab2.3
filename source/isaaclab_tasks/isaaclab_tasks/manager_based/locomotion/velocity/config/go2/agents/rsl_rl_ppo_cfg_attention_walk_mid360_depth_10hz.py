@@ -6,9 +6,9 @@
 from isaaclab.utils import configclass
 
 from isaaclab_rl.rsl_rl import (
-    RslRlOnPolicyRunnerCfgAttentionAME2,
-    RslRlPpoActorCriticAttentionAME2Cfg,
+    RslRlOnPolicyRunnerCfgAttention,
     RslRlPpoAlgorithmCfgAttention,
+    RslRlPpoActorCriticCfgAttention,
     RslRlSymmetryCfg,
 )
 
@@ -16,7 +16,7 @@ from isaaclab_tasks.manager_based.locomotion.velocity.mdp.symmetry import go2_at
 
 
 @configclass
-class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfgAttentionAME2):
+class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfgAttention):
     num_steps_per_env = 24
     max_iterations: int = 14001
     save_interval = 250
@@ -36,11 +36,11 @@ class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfgAttentionAME2):
             )
 
     obs_groups = {
-        "basic": ["proprioception", "privileged"],
+        "basic": ["proprioception"],
         "scan": ["mapScans"],
         "critic": ["proprioception", "mapScansCritic", "privileged"],
     }
-    policy = RslRlPpoActorCriticAttentionAME2Cfg(
+    policy = RslRlPpoActorCriticCfgAttention(
         init_noise_std=1.0,
         basic_obs_normalization=False,
         scan_obs_normalization=False,
@@ -48,23 +48,13 @@ class UnitreeGo2LocoSkillPPORunnerCfg(RslRlOnPolicyRunnerCfgAttentionAME2):
         actor_hidden_dims=[512, 256, 128],
         critic_hidden_dims=[512, 256, 128],
         activation="elu",
-        map_obs_group="mapScans",
         scan_size_x=17,
         scan_size_y=11,
-        scan_channels=3,
-        state_embedding_dim=64,
-        map_embedding_dim=64,
         mha_embed_dim=64,
-        slot_num_heads=8,
-        slot_num_slots=8,
-        slot_top_k=8,
-        slot_routed_slots=1,
-        slot_layers=1,
-        slot_dropout=0.05,
-        terrain_positional_dim=16,
-        terrain_cnn_channels=(8, 48),
-        terrain_kernel_size=5,
-        terrain_use_fusion=False,
+        mha_num_heads=8,
+        mha_dropout=0.05,
+        basic_obs_dims_list=[3, 3, 3, 12, 12, 12],
+        basic_obs_history_length=3,
     )
     algorithm = RslRlPpoAlgorithmCfgAttention(
         value_loss_coef=1.0,

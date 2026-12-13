@@ -18,7 +18,7 @@ def _make_observation(num_envs: int = 2) -> TensorDict:
             "proprioception_noised": torch.randn(num_envs, 20, 42),
             "mid360_depth_image": torch.randn(num_envs, 32, 180, 4),
             "mid360_body_label": torch.rand(num_envs, 32, 180).round(),
-            "proprioception": torch.randn(num_envs, 45),
+            "proprioception": torch.randn(num_envs, 135),
             "privileged": torch.randn(num_envs, 30),
             "mapScans": torch.randn(num_envs, 17 * 11 * 3),
             "mapScansCritic": torch.randn(num_envs, 17 * 11),
@@ -31,15 +31,15 @@ def _make_policy(obs: TensorDict) -> StudentAttentionAME2:
     obs_groups = {
         "policy": ["proprioception_noised", "mid360_depth_image"],
         "critic": ["proprioception", "mapScansCritic", "privileged"],
-        "teacher_basic": ["proprioception", "privileged"],
+        "teacher_basic": ["proprioception"],
         "teacher_scan": ["mapScans"],
     }
     return StudentAttentionAME2(
         obs,
         obs_groups,
         num_actions=12,
-        state_embedding_dim=32,
-        map_embedding_dim=32,
+        state_embedding_dim=64,
+        map_embedding_dim=64,
         mha_embed_dim=64,
         slot_num_heads=4,
         slot_num_slots=4,
@@ -63,8 +63,8 @@ def test_student_attention_forward_and_teacher_load() -> None:
     assert action.shape == (2, 12)
     assert value.shape == (2, 1)
     assert teacher_action.shape == (2, 12)
-    assert student_embedding.shape == (2, 32)
-    assert teacher_embedding.shape == (2, 32)
+    assert student_embedding.shape == (2, 64)
+    assert teacher_embedding.shape == (2, 64)
     assert policy.body_mask.shape == (2, 32 * 180)
     assert not policy.loaded_teacher
 
@@ -108,6 +108,7 @@ def test_attention_distillation_update() -> None:
     algorithm.compute_returns(obs)
     loss_dict = algorithm.update()
     assert "action_distillation" in loss_dict
+    assert "state_alignment" in loss_dict
     assert "embedding_alignment" in loss_dict
     assert "completion_grid" in loss_dict
     assert "completion_body" in loss_dict

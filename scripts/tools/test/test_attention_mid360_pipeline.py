@@ -45,17 +45,19 @@ def test_teacher_and_student_agent_configs():
     student = (GO2_DIR / "agents/rsl_rl_distillation_cfg_attention_walk_mid360_depth_10hz.py").read_text(
         encoding="utf-8"
     )
-    assert "ActorCriticAttentionAME2" in teacher
-    assert '"basic": ["proprioception", "privileged"]' in teacher
-    assert "terrain_use_fusion=False" in teacher
-    assert "slot_num_slots=8" in teacher
-    assert "slot_top_k=8" in teacher
+    assert "RslRlPpoActorCriticCfgAttention" in teacher
+    assert "ActorCriticAttentionAME2" not in teacher
+    assert '"basic": ["proprioception"]' in teacher
+    assert "mha_num_heads=8" in teacher
+    assert "basic_obs_dims_list=[3, 3, 3, 12, 12, 12]" in teacher
+    assert "basic_obs_history_length=3" in teacher
     assert "RslRlAttentionDistillationPolicyCfg" in student
     assert "required_teacher_stage = \"stage3\"" in student
     assert "history_length=20" in student
     assert "slot_num_slots=8" in student
     assert "slot_top_k=8" in student
     assert "action_distill_weight=1.0" in student
+    assert "state_align_weight=0.5" in student
     assert "depth_obs_group=\"mid360_depth_image\"" in student
     assert "completion_switch_warmup_iters=500" in student
 

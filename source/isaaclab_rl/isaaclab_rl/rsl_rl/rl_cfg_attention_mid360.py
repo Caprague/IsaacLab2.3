@@ -119,6 +119,7 @@ class RslRlAttentionDistillationAlgorithmCfg:
     schedule: str = "adaptive"
     desired_kl: float = 0.01
     action_distill_weight: float = 1.0
+    state_align_weight: float = 0.5
     embed_distill_weight: float = 1.0
     loss_type: str = "mse"
     optimizer: str = "adam"

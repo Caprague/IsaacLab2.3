@@ -24,7 +24,7 @@ class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlAttentionDistillationRunnerC
     obs_groups = {
         "policy": ["proprioception_noised", "mid360_depth_image"],
         "critic": ["proprioception", "mapScansCritic", "privileged"],
-        "teacher_basic": ["proprioception", "privileged"],
+        "teacher_basic": ["proprioception"],
         "teacher_scan": ["mapScans"],
         "student_aux": ["mid360_body_label"],
     }
@@ -81,6 +81,7 @@ class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlAttentionDistillationRunnerC
         schedule="adaptive",
         desired_kl=0.01,
         action_distill_weight=1.0,
+        state_align_weight=0.5,
         embed_distill_weight=1.0,
         loss_type="mse",
         optimizer="adam",

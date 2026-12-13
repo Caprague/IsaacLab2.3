@@ -22,10 +22,11 @@ class _TorchStudentAttentionMid360Exporter(torch.nn.Module):
         self.completion = copy.deepcopy(policy.student_completion)
         self.local_encoder = copy.deepcopy(policy.student_local_encoder)
         self.terrain_encoder = copy.deepcopy(policy.student_terrain_encoder)
+        self.map_head = copy.deepcopy(policy.student_map_head)
         self.actor = copy.deepcopy(policy.student_actor)
         self.conf_floor = conf_floor
 
-        x2 = torch.linspace(-1.6, 1.6, policy.scan_size_x)
+        x2 = torch.linspace(-0.8, 2.4, policy.scan_size_x)
         y2 = torch.linspace(-1.0, 1.0, policy.scan_size_y)
         grid_y2, grid_x2 = torch.meshgrid(y2, x2, indexing="ij")
         self.register_buffer("grid_x2", grid_x2)
@@ -44,7 +45,14 @@ class _TorchStudentAttentionMid360Exporter(torch.nn.Module):
         local_features = self.local_encoder(grid)
         local_features = local_features * confidence.reshape(batch_size, -1, 1)
         valid = (confidence > self.conf_floor).reshape(batch_size, -1)
-        map_embedding, _ = self.terrain_encoder(local_features, state_embedding, point_mask=valid)
+        terrain_features, _ = self.terrain_encoder(
+            local_features,
+            padding_mask=~valid,
+            return_attention=False,
+        )
+        pooled = (terrain_features * valid.unsqueeze(-1).to(terrain_features.dtype)).sum(dim=1)
+        pooled = pooled / valid.sum(dim=1, keepdim=True).clamp_min(1.0).to(pooled.dtype)
+        map_embedding = self.map_head(pooled)
         return self.actor(torch.cat((state_embedding, map_embedding), dim=-1))
 
 

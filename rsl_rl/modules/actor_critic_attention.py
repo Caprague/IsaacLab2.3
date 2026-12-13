@@ -71,6 +71,8 @@ class ActorNetworkMHA(nn.Module):
 
         # 中间变量，存储 MHA 输出的注意力权重
         self.register_buffer('_attention_storage', torch.zeros(1, 1), persistent=False)
+        self._last_state_embedding: torch.Tensor | None = None
+        self._last_map_embedding: torch.Tensor | None = None
 
         # Actor 主网络，将 Map Scan Feature2 和 basic x num_hist 拼接后，输入到 3 层全连接网络，输出 action
         actor_layers = []
@@ -87,6 +89,14 @@ class ActorNetworkMHA(nn.Module):
     @property
     def mha_attention_weights(self) -> torch.Tensor:
         return self._attention_storage
+
+    @property
+    def state_embedding(self) -> torch.Tensor:
+        return self._last_state_embedding
+
+    @property
+    def map_embedding(self) -> torch.Tensor:
+        return self._last_map_embedding
 
     def forward(self, basic_obs, scan_obs):
         # # 断言检查观测维度
@@ -113,9 +123,12 @@ class ActorNetworkMHA(nn.Module):
         # 输入 K-V 形状 [batch_size, 11*17, 64]，输入 Q 形状 [batch_size, 1, 47]
         # 输出 Map Scan Feature2，形状 [batch_size, 1, 64]
         # 直接接收两个返回值，不需要检查长度
-        scan_feature2, attn_weights = self.MHA(self.BasicLinear(basic), scan_feature1)
+        state_embedding = self.BasicLinear(basic)
+        scan_feature2, attn_weights = self.MHA(state_embedding, scan_feature1)
         if attn_weights is not None:
             self._attention_storage = attn_weights.clone().data
+        self._last_state_embedding = state_embedding.squeeze(1).detach()
+        self._last_map_embedding = scan_feature2.squeeze(1).detach()
 
         # 拼接 Map Scan Feature2 和 basic，形状 [batch_size, 470+64]
         actor_obs = torch.cat([basic_obs, scan_feature2.squeeze(1)], dim=1)
@@ -294,6 +307,18 @@ class ActorCriticAttention(nn.Module):
         for obs_group in self.obs_groups["scan"]:
             obs_list.append(obs[obs_group])
         return torch.cat(obs_list, dim=-1)
+
+    def get_state_embedding(self, obs):
+        basic_obs = self.basic_obs_normalizer(self.get_basic_obs(obs))
+        scan_obs = self.scan_obs_normalizer(self.get_scan_obs(obs))
+        self.actor(basic_obs, scan_obs)
+        return self.actor.state_embedding
+
+    def get_map_embedding(self, obs):
+        basic_obs = self.basic_obs_normalizer(self.get_basic_obs(obs))
+        scan_obs = self.scan_obs_normalizer(self.get_scan_obs(obs))
+        self.actor(basic_obs, scan_obs)
+        return self.actor.map_embedding
 
     def get_critic_obs(self, obs):
         obs_list = []

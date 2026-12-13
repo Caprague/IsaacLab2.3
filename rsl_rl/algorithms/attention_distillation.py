@@ -34,6 +34,7 @@ class AttentionDistillation:
         schedule: str = "adaptive",
         desired_kl: float = 0.01,
         action_distill_weight: float = 1.0,
+        state_align_weight: float = 0.5,
         embed_distill_weight: float = 1.0,
         loss_type: str = "mse",
         optimizer: str = "adam",
@@ -68,6 +69,7 @@ class AttentionDistillation:
         self.schedule = schedule
         self.desired_kl = desired_kl
         self.action_distill_weight = action_distill_weight
+        self.state_align_weight = state_align_weight
         self.embed_distill_weight = embed_distill_weight
         self.completion_grid_weight = completion_grid_weight
         self.completion_body_weight = completion_body_weight
@@ -157,6 +159,7 @@ class AttentionDistillation:
             "surrogate": 0.0,
             "entropy": 0.0,
             "action_distillation": 0.0,
+            "state_alignment": 0.0,
             "embedding_alignment": 0.0,
             "completion_grid": 0.0,
             "completion_body": 0.0,
@@ -227,6 +230,9 @@ class AttentionDistillation:
             student_embedding = self.policy.get_student_map_embedding(obs_batch)
             teacher_embedding = self.policy.get_teacher_map_embedding(obs_batch).detach()
             embedding_loss = self.loss_fn(student_embedding, teacher_embedding)
+            student_state_embedding = self.policy.get_student_state_embedding(obs_batch)
+            teacher_state_embedding = self.policy.get_teacher_state_embedding(obs_batch).detach()
+            state_align_loss = self.loss_fn(student_state_embedding, teacher_state_embedding)
 
             completion_grid_loss = torch.zeros((), device=self.device)
             completion_body_loss = torch.zeros((), device=self.device)
@@ -260,6 +266,7 @@ class AttentionDistillation:
                 + self.value_loss_coef * value_loss
                 - self.entropy_coef * entropy_batch.mean()
                 + self.action_distill_weight * action_distill_loss
+                + self.state_align_weight * state_align_loss
                 + self.embed_distill_weight * embedding_loss
                 + self.completion_grid_weight * completion_grid_loss
                 + self.completion_body_weight * completion_body_loss
@@ -275,6 +282,7 @@ class AttentionDistillation:
             means["surrogate"] += surrogate_loss.item()
             means["entropy"] += entropy_batch.mean().item()
             means["action_distillation"] += action_distill_loss.item()
+            means["state_alignment"] += state_align_loss.item()
             means["embedding_alignment"] += embedding_loss.item()
             means["completion_grid"] += completion_grid_loss.item()
             means["completion_body"] += completion_body_loss.item()

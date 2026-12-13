@@ -36,7 +36,7 @@ def _make_obs(batch: int) -> TensorDict:
             "proprioception_noised": torch.randn(batch, 20, 42),
             "mid360_depth_image": torch.randn(batch, 32, 180, 4),
             "mapScans": torch.randn(batch, 17 * 11 * 3),
-            "proprioception": torch.randn(batch, 30),
+            "proprioception": torch.randn(batch, 135),
             "privileged": torch.randn(batch, 12),
             "mapScansCritic": torch.randn(batch, 17 * 11),
             "mid360_body_label": torch.rand(batch, 32, 180).round(),
@@ -50,7 +50,7 @@ def test_student_depth_image_forward() -> None:
     obs_groups = {
         "policy": ["proprioception_noised", "mid360_depth_image"],
         "critic": ["proprioception", "mapScansCritic", "privileged"],
-        "teacher_basic": ["proprioception", "privileged"],
+        "teacher_basic": ["proprioception"],
         "teacher_scan": ["mapScans"],
     }
     policy = StudentAttentionAME2(

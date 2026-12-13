@@ -14,12 +14,12 @@ from torch.distributions import Normal
 
 from rsl_rl.networks import (
     LSIOEncoder,
+    MHMiTA,
     MLP,
     Mid360ElevationCompletion,
-    SlotMiTAEncoder,
     TerrainLocalEncoder,
 )
-from rsl_rl.modules.actor_critic_attention_mid360 import ActorCriticAttentionAME2
+from rsl_rl.modules.actor_critic_attention import ActorCriticAttention
 
 
 class StudentAttentionAME2(nn.Module):
@@ -142,16 +142,18 @@ class StudentAttentionAME2(nn.Module):
             use_fusion=terrain_use_fusion,
             activation=activation,
         )
-        self.student_terrain_encoder = SlotMiTAEncoder(
-            token_dim=mha_embed_dim,
-            state_dim=state_embedding_dim,
-            map_dim=map_embedding_dim,
+        self.student_terrain_encoder = MHMiTA(
+            dim=mha_embed_dim,
             num_heads=slot_num_heads,
-            num_slots=slot_num_slots,
+            num_landmarks=slot_num_slots,
             top_k=slot_top_k,
-            routed_slots=slot_routed_slots,
-            slot_layers=slot_layers,
-            dropout=slot_dropout,
+            routed_experts=slot_routed_slots,
+            attention_dropout=slot_dropout,
+        )
+        self.student_map_head = MLP(
+            input_dim=mha_embed_dim,
+            output_dim=map_embedding_dim,
+            hidden_dims=(mha_embed_dim,),
             activation=activation,
         )
         self.student_actor = MLP(
@@ -179,24 +181,17 @@ class StudentAttentionAME2(nn.Module):
         self.register_buffer("grid_x2", grid_x2)
         self.register_buffer("grid_y2", grid_y2)
 
-        self.teacher = ActorCriticAttentionAME2(
+        self.teacher = ActorCriticAttention(
             obs,
             {"basic": obs_groups["teacher_basic"], "scan": obs_groups["teacher_scan"], "critic": obs_groups["critic"]},
             num_actions,
-            map_obs_group=obs_groups["teacher_scan"][0],
-            state_embedding_dim=state_embedding_dim,
-            map_embedding_dim=map_embedding_dim,
             mha_embed_dim=mha_embed_dim,
-            slot_num_heads=slot_num_heads,
-            slot_num_slots=slot_num_slots,
-            slot_top_k=slot_top_k,
-            slot_routed_slots=slot_routed_slots,
-            slot_layers=slot_layers,
-            slot_dropout=slot_dropout,
-            terrain_positional_dim=terrain_positional_dim,
-            terrain_cnn_channels=terrain_cnn_channels,
-            terrain_kernel_size=terrain_kernel_size,
-            terrain_use_fusion=terrain_use_fusion,
+            mha_num_heads=slot_num_heads,
+            mha_dropout=slot_dropout,
+            scan_size_x=scan_size_x,
+            scan_size_y=scan_size_y,
+            basic_obs_dims_list=[3, 3, 3, 12, 12, 12],
+            basic_obs_history_length=3,
             actor_hidden_dims=teacher_hidden_dims,
             critic_hidden_dims=critic_hidden_dims,
             activation=activation,
@@ -270,7 +265,18 @@ class StudentAttentionAME2(nn.Module):
             local_features = local_features * confidence.reshape(grid.shape[0], -1, 1)
             valid = (confidence > self.completion_conf_floor).reshape(grid.shape[0], -1)
 
-        map_embedding, attention = self.student_terrain_encoder(local_features, state_embedding, point_mask=valid)
+        terrain_features, attention = self.student_terrain_encoder(
+            local_features,
+            padding_mask=~valid,
+            return_attention=True,
+        )
+        pooled = (terrain_features * valid.unsqueeze(-1).to(terrain_features.dtype)).sum(dim=1)
+        pooled = pooled / valid.sum(dim=1, keepdim=True).clamp_min(1.0).to(pooled.dtype)
+        map_embedding = self.student_map_head(pooled)
+        # Reduce full MiTA per-query attention to one per-token importance map so the
+        # existing visualization code keeps its [B, H, 1, P] interface.
+        if attention is not None:
+            attention = attention.mean(dim=-1).unsqueeze(2)
         self._last_map_embedding = map_embedding
         self._last_attention = attention
         return state_embedding, map_embedding, attention
@@ -302,9 +308,16 @@ class StudentAttentionAME2(nn.Module):
         with torch.no_grad():
             return self.teacher.get_map_embedding(obs)
 
+    def get_teacher_state_embedding(self, obs: TensorDict) -> torch.Tensor:
+        with torch.no_grad():
+            return self.teacher.get_state_embedding(obs)
+
     def get_student_map_embedding(self, obs: TensorDict) -> torch.Tensor:
         _, map_embedding, _ = self._student_encode(obs)
         return map_embedding
+
+    def get_student_state_embedding(self, obs: TensorDict) -> torch.Tensor:
+        return self.student_state_encoder(obs[self.proprio_obs_group])
 
     @property
     def action_mean(self) -> torch.Tensor:
@@ -391,6 +404,7 @@ class StudentAttentionAME2(nn.Module):
                 ("completion", self.student_completion),
                 ("local_encoder", self.student_local_encoder),
                 ("terrain_encoder", self.student_terrain_encoder),
+                ("map_head", self.student_map_head),
                 ("actor", self.student_actor),
                 ("critic", self.student_critic),
             ):
