@@ -214,6 +214,7 @@ class StudentAttentionAME2(nn.Module):
         else:
             raise ValueError(f"Unknown standard deviation type: {noise_std_type}")
         self.distribution: Normal | None = None
+        self._last_state_embedding: torch.Tensor | None = None
         self._last_map_embedding: torch.Tensor | None = None
         self._last_attention: torch.Tensor | None = None
         self._last_elevation: torch.Tensor | None = None
@@ -269,6 +270,7 @@ class StudentAttentionAME2(nn.Module):
             valid = (confidence > self.completion_conf_floor).reshape(grid.shape[0], -1)
 
         map_embedding, attention = self.student_terrain_encoder(local_features, state_embedding, point_mask=valid)
+        self._last_state_embedding = state_embedding
         self._last_map_embedding = map_embedding
         self._last_attention = attention
         return state_embedding, map_embedding, attention
@@ -305,11 +307,19 @@ class StudentAttentionAME2(nn.Module):
             return self.teacher.get_state_embedding(obs)
 
     def get_student_map_embedding(self, obs: TensorDict) -> torch.Tensor:
-        _, map_embedding, _ = self._student_encode(obs)
-        return map_embedding
+        # Reuse the embedding produced by the most recent ``_student_encode``
+        # (the PPO ``act`` call on the same mini-batch) instead of running the
+        # heavy Mid360 completion network a second time.  This halves the
+        # update-phase compute and autograd activation memory.
+        if self._last_map_embedding is None:
+            _, map_embedding, _ = self._student_encode(obs)
+            return map_embedding
+        return self._last_map_embedding
 
     def get_student_state_embedding(self, obs: TensorDict) -> torch.Tensor:
-        return self.student_state_encoder(obs[self.proprio_obs_group])
+        if self._last_state_embedding is None:
+            return self.student_state_encoder(obs[self.proprio_obs_group])
+        return self._last_state_embedding
 
     @property
     def action_mean(self) -> torch.Tensor:

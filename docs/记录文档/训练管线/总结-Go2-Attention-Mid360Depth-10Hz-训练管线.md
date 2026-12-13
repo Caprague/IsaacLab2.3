@@ -353,7 +353,7 @@ L = PPO_surrogate
 
 - `num_steps_per_env=24`
 - `max_iterations=8001`
-- 5 epochs × 8 mini-batches
+- 5 epochs × 16 mini-batches（1024 环境下降 update 峰值激活显存）
 - 初始学习率 `1e-4`
 - `required_teacher_stage="stage3"`
 - `teacher_experiment_name="Go2-Loco-Attention-Walk-Mid360Depth-10Hz"`
@@ -463,6 +463,9 @@ Stage4（Mid360 深度图 → 高程补全 + LSIO + SlotMiTA 学生蒸馏）
   地图编码三类对齐接口均正常。
 - 补全网络状态条件化（50Hz 状态 + 10Hz 深度 → 50Hz 高程）、LSIO 历史缩减为
   10 步、补全网络瘦身均已通过本机 Stage4 headless 冒烟。
+- 修复 Mid360 深度图未命中射线 NaN 污染（`nan_to_num`），update 阶段不再出现
+  BCE `device-side assert`；同时复用 update 内的学生嵌入缓存，避免补全网络在
+  `act` 与 `get_student_map_embedding` 中重复前向。
 - 仍需在服务器执行：Stage1–3 当前形态的完整重训、Stage4 长时蒸馏、回放导出，
   以及旧 `Go2-Loco-Attention-Walk` 任务回归。
 

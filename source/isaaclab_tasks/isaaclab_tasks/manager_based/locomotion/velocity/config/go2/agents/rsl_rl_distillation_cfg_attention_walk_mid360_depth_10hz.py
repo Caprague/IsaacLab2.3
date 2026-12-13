@@ -70,7 +70,7 @@ class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlAttentionDistillationRunnerC
     )
     algorithm = RslRlAttentionDistillationAlgorithmCfg(
         num_learning_epochs=5,
-        num_mini_batches=8,
+        num_mini_batches=16,
         clip_param=0.2,
         gamma=0.99,
         lam=0.95,

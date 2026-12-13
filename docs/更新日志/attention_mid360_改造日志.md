@@ -266,3 +266,25 @@
 - 状态条件化验证：固定深度、扰动状态，补全 elevation 输出随之变化。
 - 本机 Stage4 蒸馏 0 迭代 headless 冒烟（legacy teacher `model_42000.pt`）通过，
   观测 `proprioception_noised=(2,10,45)`，策略正常构建并加载教师。
+
+### 后续修复（云端 1024 环境 OOM / 训练异常慢）
+- 现象：1024 环境启动 OOM，失败点为 `get_student_map_embedding → _completion_forward`，
+  分配约 142 MiB 时显存耗尽；去掉 OOM 后 update 阶段又在 BCE 处触发 CUDA
+  `device-side assert`。
+- 显存根因：`act(obs_batch)` 与 `get_student_map_embedding(obs_batch)` 各跑一次完整补全网络，
+  3072 样本 × 187 格 × 64 隐层 ≈140 MiB/张量，且 body-mask 解码在 3072 批次下单个
+  上采样中间张量约 1.08 GiB，两份自动求导图叠加；同时 update 计算量翻倍导致"异常慢"。
+- 数值根因：`ray_hits_b` 对未命中射线返回 NaN 坐标，`_mid360_depth_image_4ch` 的
+  `clamp` 不清除 NaN，补全特征图被污染 → elevation/confidence/body 全 NaN →
+  `binary_cross_entropy` 的 CUDA kernel 断言失败。该 NaN 污染此前被 OOM 掩盖。
+- 修复：
+  - `student_attention_mid360.py` 缓存 `_student_state_embedding` 与
+    `_student_map_embedding`，`get_student_*_embedding` 复用最近一次 `_student_encode`
+    的结果，使每个 mini-batch 只前向一次补全网络。
+  - `go2_loco_attention_walk_mid360_depth_10hz_cfg.py` 的 `_mid360_depth_image_4ch`
+    对坐标做 `torch.nan_to_num(..., nan=0.0)` 后再 `clamp`，未命中射线（valid=0）
+    的 xyz 置 0。
+  - Stage4 `num_mini_batches=8 → 16`，1024 环境下 mini-batch 由 3072 降到 1536。
+- 验证：8 环境实测 `mid360_depth_image` NaN 从 34722 降为 0，补全输出全部有限；
+  64 环境 1 轮 Stage4 蒸馏（legacy teacher）update/backward 成功，损失有限
+  （completion_grid=0.158、completion_conf=0.692、completion_body=0.624）。

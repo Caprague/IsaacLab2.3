@@ -64,7 +64,10 @@ def _mid360_depth_image_4ch(env, sensor_cfg: SceneEntityCfg):
     mask = sensor.data.ray_hits_mask
     points = points_b.view(num_envs, width, height, 3).transpose(1, 2)
     valid = mask.view(num_envs, width, height).transpose(1, 2).unsqueeze(-1)
-    points = (points / sensor.cfg.max_distance).clamp(-1.0, 1.0)
+    # Missed rays carry NaN coordinates in ``ray_hits_b``; replace them with 0
+    # before feeding the CNN.  ``clamp`` alone keeps NaN, which would poison the
+    # whole completion feature map (and later trigger a BCE device-side assert).
+    points = torch.nan_to_num(points / sensor.cfg.max_distance, nan=0.0).clamp(-1.0, 1.0)
     return torch.cat((points, valid.float()), dim=-1)
 
 
