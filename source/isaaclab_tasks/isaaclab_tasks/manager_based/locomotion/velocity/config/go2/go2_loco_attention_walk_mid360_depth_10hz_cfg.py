@@ -13,6 +13,7 @@ from isaaclab.assets import ArticulationCfg
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.markers.config import RAY_CASTER_ATTENTION_MARKER_CFG
 from isaaclab.sensors import RayCasterLidarCfg, patterns
@@ -228,7 +229,19 @@ class Go2AttentionMid360EnvCfg(_OldGo2LocomotionSkillEnvCfg):
         self.observations.mapScans.enable_corruption = False
         self.observations.mapScansCritic.enable_corruption = False
         self.observations.privileged.enable_corruption = False
-        self.rewards.undesired_contacts_head = None
+        if self.stage == "stage1":
+            self.rewards.undesired_contacts_head = None
+        else:
+            # The repaired Mid360 head is merged into the base body, so a
+            # light base contact is the closest head-collision proxy available.
+            self.rewards.undesired_contacts_head = RewTerm(
+                func=mdp.undesired_contacts,
+                weight=-20.0,
+                params={
+                    "sensor_cfg": SceneEntityCfg("contact_forces", body_names="base"),
+                    "threshold": 1.0,
+                },
+            )
         if self.stage == "stage1":
             self.rewards.base_acc_l2 = None
             self.rewards.flat_orientation_l2 = None
