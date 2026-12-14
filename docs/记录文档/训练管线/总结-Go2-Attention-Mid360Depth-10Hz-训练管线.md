@@ -172,25 +172,43 @@ critic = MLP[512,256,128](proprioception + mapScansCritic + privileged) → valu
 教师不再使用 SlotMiTA、TerrainLocalEncoder 或 LSIO。教师 Actor 只观察本体和
 地图；Critic 观察额外特权状态。
 
+> 图 1：教师 `ActorCriticAttention`（Stage1–3）。actor 312,633 + critic 352,769 +
+> std 12 = **665,414 参数**；地形 token 由 `ScanCNNEncoder(z) + xyz` 直接构成。
+
 ```mermaid
 flowchart TD
-  A["proprioception 135<br/>(3 帧展平)"] --> B["取最新帧 45"]
-  B --> S["BasicLinear 45→64"]
+  subgraph IN1["教师输入"]
+    A["proprioception 135<br/>45×3 帧展平"]
+    C["mapScans 561<br/>17×11×3，50Hz 特权高度图"]
+    P["critic：proprioception +<br/>mapScansCritic 187 + privileged 45"]
+  end
+  A --> B["取最新帧 45"]
+  B --> S["BasicLinear 45→64<br/>2,944"]
   S --> SQ["state_embedding 64"]
-  C["mapScans 561"] --> D["reshape 11×17×3"]
-  D --> E["ScanCNNEncoder<br/>z → 61 通道"]
-  D --> F["原始 xyz"]
-  E --> T["concat → terrain tokens 187×64"]
+  C --> D["reshape 11×17×3"]
+  D --> E["ScanCNNEncoder<br/>z→61 通道，24,877"]
+  D --> F["原始 xyz 3 通道"]
+  E --> T["terrain tokens 187×64"]
   F --> T
-  SQ --> M["MHA<br/>Q=state, K/V=tokens"]
+  SQ --> M["MHA 8 heads<br/>Q=state，K/V=tokens，16,640"]
   T --> M
   M --> G["map_embedding 64"]
-  A --> H["concat 135+64=199"]
+  A --> H["concat 135 + 64 = 199"]
   G --> H
-  H --> I["actor MLP 512→256→128"]
-  I --> O["action mean 12 + std"]
-  P["proprioception + mapScansCritic + privileged"] --> Q["critic MLP 512→256→128"]
-  Q --> V["value V"]
+  H --> I["actor MLP 512→256→128<br/>268,172"]
+  I --> O["action mean 12 + std 12"]
+  P --> Q["critic MLP 512→256→128<br/>352,769"]
+  Q --> V["value 1"]
+  subgraph EX["导出给 Stage4 的冻结目标"]
+    XA["teacher action"]
+    XS["teacher state 64"]
+    XM["teacher map 64"]
+    XT["teacher terrain tokens 187×64"]
+  end
+  O -.-> XA
+  SQ -.-> XS
+  G -.-> XM
+  T -.-> XT
 ```
 
 ### 3.2 教师 PPO 参数
@@ -240,38 +258,52 @@ student critic = critic MLP[512,256,128](特权观测 367) → [B,1]
 学生内部持有冻结的旧 `ActorCriticAttention` 教师副本（665,414 参数），用于提供
 动作、state embedding、map embedding、terrain tokens 四类对齐目标。
 
+> 图 2：Stage4 学生 `StudentAttentionAME2`。部署 actor 路径（LSIO + DepthTokenEncoder +
+> Predictor + SlotMiTA + actor + std）共 **567,372 参数**；连同冻结教师与学生 critic
+> 的总参数为 **1,585,555**，其中 Stage4 可训练 **920,141**。
+
 ```mermaid
 flowchart TD
-  subgraph SI["学生输入（部署可用）"]
-    A2["proprioception_noised 10×45"]
-    C2["mid360_depth 5761<br/>32×180 range + age"]
+  subgraph IN2["学生输入（部署可用，无特权信息）"]
+    A2["proprioception_noised 45×10"]
+    C2["mid360_depth 5761<br/>32×180 range + depth_age"]
     P2["critic 特权观测 367"]
   end
-  A2 --> LS["LSIOEncoder<br/>cmd + long Conv1d + short MLP"]
+  A2 --> LS["LSIOEncoder 91,124<br/>cmd + long Conv1d + short MLP"]
   LS --> S2["state_embedding 64"]
-  C2 --> DT["DepthTokenEncoder<br/>cyclic Conv 1→16→32→64"]
+  C2 --> DT["DepthTokenEncoder 64,512<br/>cyclic Conv 1→16→32→64"]
   DT --> T0["depth tokens 187×64"]
-  S2 --> TP["TerrainTokenPredictor<br/>state+action+age 条件"]
+  S2 --> TP["TerrainTokenPredictor 125,120<br/>state + action + age 条件"]
   T0 --> TP
-  TP --> T1["predicted tokens 187×64（50Hz）"]
-  T1 --> MTA["SlotMiTAEncoder<br/>8 slots + top-k experts"]
+  TP --> T1["predicted tokens 187×64<br/>@50Hz"]
+  T1 --> MTA["SlotMiTAEncoder 54,784<br/>8 slots / 8 heads / top-k 8"]
   S2 --> MTA
   MTA --> G2["map_embedding 64"]
   S2 --> F2["concat 128"]
   G2 --> F2
-  F2 --> H2["student actor MLP 512→256→128"]
+  F2 --> H2["student actor 231,820<br/>512→256→128"]
   H2 --> O2["action mean 12 + std"]
-  P2 --> Q2["student critic MLP 512→256→128"]
-  Q2 --> R2["value V"]
-  TCH["冻结教师 ActorCriticAttention"] --> TA["teacher actions"]
-  TCH --> TE["teacher map_embedding"]
-  TCH --> TS["teacher state_embedding"]
-  TCH --> TT["teacher terrain tokens 187×64"]
-  O2 --> LOSS["L = PPO + λa·MSE(action) + λs·MSE(state)<br/>+ λm·MSE(map) + λt·(1-cos(tokens))"]
-  TA --> LOSS
-  TE --> LOSS
-  TS --> LOSS
-  TT --> LOSS
+  P2 --> Q2["student critic 352,769<br/>512→256→128"]
+  Q2 --> R2["value 1"]
+  subgraph TG["冻结教师 ActorCriticAttention（665,414）"]
+    TCH["teacher forward"]
+    TA["teacher action"]
+    TS["teacher state 64"]
+    TE["teacher map 64"]
+    TT["teacher terrain tokens 187×64"]
+    TCH --> TA
+    TCH --> TS
+    TCH --> TE
+    TCH --> TT
+  end
+  O2 --> L1["λa·MSE(action)"]
+  S2 --> L2["λs·MSE(state)"]
+  G2 --> L3["λm·MSE(map)"]
+  T1 --> L4["λt·(1 - cos(tokens))<br/>仅在深度支撑掩码内"]
+  TA --> L1
+  TS --> L2
+  TE --> L3
+  TT --> L4
 ```
 
 ### 4.2 深度 token 编码与 50Hz 预测
