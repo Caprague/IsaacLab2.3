@@ -1,10 +1,42 @@
 # 总结：Go2-Attention-Mid360Depth-10Hz 训练管线现状
 
-> **日期**: 2026-12-13（教师回退旧 MHA、学生地形融合改为完整 MiTA；补全网络改为
-> 50Hz 状态条件化、LSIO 历史 10 步、补全网络瘦身后的形态更新）
+> **日期**: 2026-12-13；**v0.2.0 更新**: 2026-12-14
 > **范围**: `Go2-Loco-Attention-Walk-Mid360Depth-10Hz` 独立管线的配置、网络架构与训练流程
-> **状态**: v0.1.9 管线；Stage1/2/3 使用旧 Attention Walk 的
-> `ActorCriticAttention` 教师结构；Stage4 使用 Mid360 深度图学生蒸馏。
+> **状态**: v0.2.0 Stage4 已改为直接深度 token 的 JEPA 式对齐；移除显式高程补全和
+> teacher-grid 切换。Stage1/2/3 仍使用 `ActorCriticAttention` 教师结构。
+
+## v0.2.0 Stage4 当前设计
+
+```text
+mid360_depth [B,5761] = range image(5760) + depth_age(1)
+  -> DepthTokenEncoder
+  -> observed tokens [B,187,64]
+
+state_embedding [B,64]
++ previous action [B,12]
++ depth age [B,1]
+  -> TerrainTokenPredictor
+  -> 50Hz predicted tokens [B,187,64]
+
+predicted tokens + state_embedding
+  -> SlotMiTAEncoder
+  -> map_embedding [B,64]
+
+[state_embedding, map_embedding] -> actor
+```
+
+训练损失保留 PPO、动作蒸馏、state alignment 和 map embedding alignment，并新增：
+
+```text
+terrain_token_alignment =
+    mean_valid(1 - cosine(predicted_tokens, teacher_tokens.detach()))
+```
+
+教师 `mapScans` token 只作为冻结的 JEPA 目标，不进入学生策略路径。Stage4 从第一次
+更新开始即可端到端训练 depth encoder、token predictor、SlotMiTA 和 actor。
+
+> v0.1.9 的显式高程补全实现已从 Stage4 路径移除；历史设计与改造过程见
+> [attention_mid360 改造日志](../../更新日志/attention_mid360_改造日志.md)。
 
 ---
 
@@ -90,10 +122,9 @@ Stage4 学生观测：
 | 组 | 用途 | 维度 |
 |----|------|------|
 | `proprioception_noised` | 带噪本体历史 | `45×10 = 450`，帧主序 `[B,10,45]` |
-| `mid360_depth_image` | 结构化深度图 `(x,y,z,valid)`，base 系 | `[B, 32, 180, 4]` |
-| `mid360_body_label` | 自遮挡标签（用于补全网络辅助头） | `[B, 32, 180]` |
+| `mid360_depth` | 结构化 range image + frame age | `[B, 5761]` |
 
-Stage4 学生 Actor 使用 `proprioception_noised + mid360_depth_image`。
+Stage4 学生 Actor 使用 `proprioception_noised + mid360_depth`。
 Stage4 学生 Critic 保持特权 MLP，观测组与教师 Critic 相同。
 
 ### 2.3 动作、地形与传感器
@@ -187,54 +218,43 @@ Stage2/3 保留。该设置与旧 Attention Walk 的 Stage1/2/3 配置一致。
 proprioception_noised [B,10,45] ──► LSIOEncoder
                                      ├─ cmd(3, 最近帧)
                                      ├─ long: Conv1d(42→16,k5) over 10 帧 → 64
-                                     └─ short: 最近 3 帧 → 60
+                                     ├─ short: 最近 3 帧 → 60
                                      └─ MLP[256,128] → state_embedding(64)
 
-mid360_depth_image [B,32,180,4] ──► Mid360ElevationCompletion
-state_embedding(64) ──► 状态条件（50Hz）──► Mid360ElevationCompletion
-                                     ├─ encoder: 3×Conv stride2 + cyclic-pad（10Hz 深度内容）
-                                     ├─ elevation head → z_grid [B,11,17]（50Hz，随状态更新）
-                                     ├─ confidence head → conf [B,11,17]（50Hz）
-                                     └─ body mask head → [B,32,180]
+mid360_depth [B,5761] = 32×180 单通道 range image(5760) + depth_age(1)
+  ──► DepthTokenEncoder（循环卷积 1→16→32→64 + AdaptiveAvgPool 11×17）
+  ──► observed depth tokens [B,187,64]
 
-z_grid + 固定(x,y)坐标 ──► [B,11,17,3] ──► TerrainLocalEncoder(grid)
-                                      └─ terrain tokens [B,187,64]
+state_embedding(64) + previous_action(12) + depth_age(1)
+  ──► TerrainTokenPredictor（MLP 77→128→128，3×64 调制 + 2×Conv3x3 残差）
+  ──► 50Hz predicted terrain tokens [B,187,64]
 
-state_embedding(64) ─┐
-terrain tokens ───────┼─► SlotMiTAEncoder
-                                      ├─ Slot Encoder 生成 state-conditioned landmarks
-                                      ├─ 共享 landmark keys/values
-                                      └─ 局部 top-k 路由 experts
-                                      └─ 统一 softmax 注意力 + 输出投影
-                                      └─ map_embedding(64)
+predicted tokens + state_embedding
+  ──► SlotMiTAEncoder（8 slots / 8 heads / top-k=8 / 1 layer）
+  ──► map_embedding(64)
 
-student action = student actor MLP[512,256,128]([state, map]) ──► [B,12]
-student critic = student critic MLP[512,256,128](特权观测) ──► [B,1]
+student action = actor MLP[512,256,128]([state_embedding, map_embedding] = 128) → [B,12]
+student critic = critic MLP[512,256,128](特权观测 367) → [B,1]
 ```
 
-学生内部持有冻结的旧 `ActorCriticAttention` 教师副本，用于生成动作、状态编码
-和地图编码三类对齐目标。
+学生内部持有冻结的旧 `ActorCriticAttention` 教师副本（665,414 参数），用于提供
+动作、state embedding、map embedding、terrain tokens 四类对齐目标。
 
 ```mermaid
 flowchart TD
-  subgraph SI["学生输入"]
+  subgraph SI["学生输入（部署可用）"]
     A2["proprioception_noised 10×45"]
-    C2["mid360_depth_image 32×180×4"]
-    P2["critic 特权观测"]
+    C2["mid360_depth 5761<br/>32×180 range + age"]
+    P2["critic 特权观测 367"]
   end
-  A2 --> LS["LSIO: cmd + long Conv1d + short MLP"]
+  A2 --> LS["LSIOEncoder<br/>cmd + long Conv1d + short MLP"]
   LS --> S2["state_embedding 64"]
-  C2 --> CP["Mid360ElevationCompletion"]
-  S2 -.->|"50Hz 状态条件"| CP
-  CP --> ZG["z_grid 11×17 + conf 11×17（50Hz）"]
-  CP -.-> BM["body mask 32×180"]
-  TGRID["教师 mapScans 17×11×3"] --> SW{"网格源 switch"}
-  ZG --> ASM["组装 [B,11,17,3]"]
-  ASM --> SW
-  SW --> GATE["soft gate：token × conf<br/>+ 硬掩码 conf < 0.05"]
-  GATE --> D2["TerrainLocalEncoder grid"]
-  D2 --> T2["terrain tokens 187×64"]
-  T2 --> MTA["SlotMiTAEncoder<br/>shared landmarks + local top-k experts<br/>统一 softmax + 输出投影"]
+  C2 --> DT["DepthTokenEncoder<br/>cyclic Conv 1→16→32→64"]
+  DT --> T0["depth tokens 187×64"]
+  S2 --> TP["TerrainTokenPredictor<br/>state+action+age 条件"]
+  T0 --> TP
+  TP --> T1["predicted tokens 187×64（50Hz）"]
+  T1 --> MTA["SlotMiTAEncoder<br/>8 slots + top-k experts"]
   S2 --> MTA
   MTA --> G2["map_embedding 64"]
   S2 --> F2["concat 128"]
@@ -246,67 +266,51 @@ flowchart TD
   TCH["冻结教师 ActorCriticAttention"] --> TA["teacher actions"]
   TCH --> TE["teacher map_embedding"]
   TCH --> TS["teacher state_embedding"]
-  O2 --> LOSS["L = PPO + λa·MSE(action)<br/>+ λs·MSE(state) + λm·MSE(map)<br/>+ completion losses"]
+  TCH --> TT["teacher terrain tokens 187×64"]
+  O2 --> LOSS["L = PPO + λa·MSE(action) + λs·MSE(state)<br/>+ λm·MSE(map) + λt·(1-cos(tokens))"]
   TA --> LOSS
   TE --> LOSS
   TS --> LOSS
-  ZG --> LOSS
-  BM -.-> LOSS
+  TT --> LOSS
 ```
 
-### 4.2 Mid360 高程补全网络与课程切换
+### 4.2 深度 token 编码与 50Hz 预测
 
-文件：`rsl_rl/networks/mid360_elevation_completion.py`。
+文件：`rsl_rl/networks/depth_token_encoder.py`、`rsl_rl/networks/terrain_token_predictor.py`。
 
-`Mid360ElevationCompletion` 把 32×180 的结构化深度图直接回归为教师同格式的
-机器人中心 17×11 高程网格（z 与教师 `mapScans` 使用同一套 `scale=2.0,
-clip=(-1.5,1.5)` 归一化），另输出逐格置信度和逐像素自遮挡 mask。
+`DepthTokenEncoder` 与已跑通的 GRU 管线 `StudentDepthCNN` 使用同一套深度输入与
+卷积骨干，但保留空间特征图而不做全局池化：
 
-输入通道为 `(x, y, z, valid)`。编码器为三层 stride-2 卷积并做水平 cyclic
-padding（360° 环绕）；高程/置信度头通过可学习输出坐标嵌入做坐标条件解码；
-自遮挡头从最深特征上采样回原图分辨率。
+- 输入是单通道 `32×180` log-range 图（`mid360_grid_depth_image`，与 GRU 管线同源），
+  `depth_image_age` 作为独立标量拼在观测尾部；
+- 宽度方向手工 `cat` 首尾两列实现 360° 循环卷积，高度方向零填充；
+- `Conv2d(1→16,k5,s1) → Conv2d(16→32,k5,s2) → Conv2d(32→64,k5,s2)`；
+- `AdaptiveAvgPool2d(11,17)` 后展平为 `[B,187,64]` token；
+- 用 `adaptive_max_pool2d(depth>0)` 生成逐 token 支撑掩码，供 SlotMiTA 的
+  masked attention 使用。
 
-补全网络被进一步改造为**多速率状态条件化**：深度图内容以 10 Hz 刷新，而高程
-与置信度解码头额外接受 LSIO 的 50 Hz `state_embedding`（经 `Linear(64→32)` 投影
-后拼入坐标条件）。因此两次深度帧之间即使深度内容不变，补全网格也会随本体状态
-更新，追踪机器人自运动并输出 50 Hz 的 `z_grid/confidence`。该 50 Hz 输出直接
-由 50 Hz 的教师 `mapScans` 网格监督，消除了此前"10 Hz 冻结预测对齐 50 Hz 移动
-目标"造成的训练失配。
+`TerrainTokenPredictor` 把 10 Hz 深度 token 提升为 50 Hz 状态条件 token：
 
-精简后的补全配置：`completion_encoder_channels=(16,32,64)`、
-`completion_bottleneck_dim=64`、`completion_state_cond_dim=32`。
+- 条件分支 `[state_embedding(64), previous_action(12), depth_age(1)] → MLP(77→128→128)`；
+- `Linear(128→192)` 输出逐通道 `scale / bias / gate`；
+- token 网格上做 `Conv3x3(64→64)+ELU+Conv3x3(64→64)` 残差；
+- `token + sigmoid(gate) · (1+tanh(scale)) · residual + bias`，`modulation` 零初始化，
+  因此训练起点是恒等映射：先学"保留深度特征"，再逐步注入状态修正。
 
-| 头 | 真值 label | 损失 | 阶段 |
-|----|-----------|------|------|
-| elevation（z 网格） | 教师 `mapScans` 的 z 通道（17×11，归一化） | 有效格 L1 | 教师网格阶段 |
-| confidence | `|z_pred - z_teacher| < margin` 的 inlier 二值标签 | BCE | 教师网格阶段 |
-| body mask | `ray_mesh_ids`：0=地面、非 0=机器人连杆 | BCE | 教师网格阶段 |
+当前实现每个控制步都会重跑一次深度 CNN（环境以 10 Hz 更新 range image，中间帧
+复用同一张深度图），`depth_image_age` 用于告诉 predictor 当前帧有多旧，不承担
+跳帧门控。
 
-Stage4 蒸馏采用两段课程：
-
-1. **教师网格阶段**：`use_teacher_grid=True`，学生局部编码器直接使用教师
-   `mapScans` 网格；补全网络由监督损失引导。
-2. **预测网格阶段**：补全网格与教师网格的 L1 EMA 连续低于阈值后切换，
-   `use_teacher_grid=False`，学生改用自身补全网格。
-
-预测网格阶段使用软门控：地形 token 乘以连续置信度，仅对
-`confidence < completion_conf_floor` 保留硬掩码。
-
-切换配置：
-
-```text
-completion_switch_warmup_iters=500
-completion_switch_threshold=0.05
-completion_switch_ema_decay=0.99
-completion_switch_min_hold_iters=100
-```
+> v0.1.9 的 `Mid360ElevationCompletion` 显式高程补全、置信度/body-mask 监督和
+> teacher-grid 课程已整体移除，代码文件保留但不再被 Stage4 引用。
 
 ### 4.3 学生 SlotMiTA 统一注意力融合
 
 文件：`rsl_rl/networks/slot_mita_encoder.py`。
 
-学生重新使用 `SlotMiTAEncoder`。Slot Encoder 从 LSIO 状态编码生成
-state-conditioned landmark 查询，随后按标准 MiTA 流程输出 map_embedding：
+学生重新使用 `SlotMiTAEncoder`。输入为 187 个深度/预测 token（`[B,187,64]`）与
+`state_embedding(64)`；Slot Encoder 从状态编码生成 state-conditioned landmark
+查询，随后按标准 MiTA 流程输出 map_embedding：
 
 ```text
 shared landmarks：对全部 terrain token 做 masked attention，得到共享 K/V
@@ -318,7 +322,8 @@ final：拼接 [shared K/V, local K/V]
 ```
 
 最终输出不再使用简单线性融合，而是标准 MiTA 的“聚合后 softmax 统一融合 +
-投影”，并与旧教师导出的 64 维 MHA map embedding 对齐。
+投影”，并与冻结教师 MHA 输出的 64 维 map embedding 对齐。深度支撑掩码会传入
+masked attention，无效 token 不参与共享 K/V。
 
 ### 4.4 蒸馏损失
 
@@ -331,9 +336,7 @@ L = PPO_surrogate
   + λ_action · MSE(student_action, teacher_action)
   + λ_state  · MSE(student_state, teacher_state)
   + λ_map    · MSE(student_map, teacher_map)
-  + λ_grid   · L1(student_z_grid, teacher_z_grid)     （仅教师网格阶段）
-  + λ_body   · BCE(student_body_mask, body_label)      （仅教师网格阶段）
-  + λ_conf   · BCE(student_conf, inlier_label)          （仅教师网格阶段）
+  + λ_token  · mean_valid(1 - cosine(student_tokens, teacher_tokens.detach()))
 ```
 
 当前权重：
@@ -342,27 +345,100 @@ L = PPO_surrogate
 λ_action = 1.0
 λ_state  = 0.5
 λ_map    = 1.0
-λ_grid   = 1.0
-λ_body   = 0.1
-λ_conf   = 0.5
+λ_token  = 1.0
 ```
 
-教师全程冻结。
+- `terrain_token_alignment` 只在深度支撑掩码为真的 token 上取平均，无效观测不
+  参与对齐；
+- 教师 token 全程 `detach`，作为冻结的 JEPA 目标，不需要 projector、EMA target
+  或 stop-gradient 之外的防坍塌机制；
+- 不再有 elevation / confidence / body-mask 监督，也没有 teacher-grid 课程切换。
+
+教师全程冻结（`requires_grad=False`），仅 forward 提供四类目标。
 
 ### 4.5 Stage4 配置
 
-- `num_steps_per_env=24`
+- `num_steps_per_env=60`
 - `max_iterations=8001`
-- 5 epochs × 16 mini-batches（1024 环境下降 update 峰值激活显存）
-- 初始学习率 `1e-4`
+- 3 epochs × 32 mini-batches
+- 初始学习率 `5e-4`，`desired_kl=0.01` 自适应调度
+- `terrain_token_weight=1.0`、`action_distill_weight=1.0`、
+  `embed_distill_weight=1.0`、`state_align_weight=0.5`
 - `required_teacher_stage="stage3"`
 - `teacher_experiment_name="Go2-Loco-Attention-Walk-Mid360Depth-10Hz"`
-- `state_align_weight=0.5`
+
+显存与吞吐冒烟（旧 `Go2-Loco-Attention-Walk` 教师 `model_42000.pt`，含真实
+update/backward）：
+
+| 配置 | 迭代耗时 | 峰值 allocated | 峰值 reserved |
+|---|---|---|---|
+| 16 env × 1 iter | 6.39 s | 0.35 GiB | 0.41 GiB |
+| 32 env × 2 iter | 6.2~8.6 s | 0.67 GiB | 0.77 GiB |
+| 64 env × 4 iter | 7.8~10.3 s | 1.30 GiB | 1.47 GiB |
+
+64 环境连续 4 个迭代峰值完全持平，按约 20 MiB/env 估算，云端 1024 环境约
+20 GiB，建议从 256/512 环境起步。
 
 Stage4 教师加载兼容两类 checkpoint：
 
 - 新 checkpoint：`params/agent.yaml` 带 `env_stage`，必须为 `stage3`。
 - 旧 Attention Walk checkpoint：无 `env_stage`，按 legacy 教师跳过阶段校验。
+
+### 4.6 教师—学生结构与参数量对比
+
+参数量由当前 agent 配置实例化策略后统计（`torch.numel`，构造时 batch=2，
+观测形状与 2.2 节一致）。学生内部冻结教师与独立教师逐参数一致，均为 665,414。
+
+整体口径：
+
+| 口径 | 组成 | 参数量 |
+|---|---|---|
+| 教师 Stage1–3（训练/推理） | actor 312,633 + critic 352,769 + std 12 | **665,414** |
+| Stage4 学生总参数 | 冻结教师 665,414 + 学生路径 567,360 + 学生 critic 352,769 + std 12 | **1,585,555** |
+| Stage4 可训练参数 | 学生路径 + 学生 critic + std（教师冻结） | **920,141** |
+| 部署导出参数 | LSIO + DepthTokenEncoder + Predictor + SlotMiTA + actor + std | **567,372** |
+
+学生各部分：
+
+| 模块 | 结构 | 参数量 | 占学生总参数 |
+|---|---|---:|---:|
+| `LSIOEncoder` | Conv1d(42→16,k5)+Linear(96→64)；短支 Linear(126→60)；融合 MLP 127→256→128→64 | 91,124 | 5.7% |
+| `DepthTokenEncoder` | Conv 1→16→32→64（k5）+ AdaptiveAvgPool(11×17) | 64,512 | 4.1% |
+| `TerrainTokenPredictor` | 条件 MLP 77→128→128；调制 128→192；残差 2×Conv3x3(64→64) | 125,120 | 7.9% |
+| `SlotMiTAEncoder` | 8 slots / 8 heads / 1 layer / top-k=8 | 54,784 | 3.5% |
+| 学生 actor | MLP 128→512→256→128→12 | 231,820 | 14.6% |
+| 学生 critic | MLP 367→512→256→128→1 | 352,769 | 22.2% |
+| `std` | 12 维动作噪声 | 12 | ≈0% |
+| 冻结教师 | `ActorNetworkMHA` + 教师 critic | 665,414 | 42.0% |
+
+教师 actor 内部：
+
+| 子模块 | 结构 | 参数量 |
+|---|---|---:|
+| `ScanCNNEncoder` | Conv(1→16,k5) + Conv(16→61,k5) | 24,877 |
+| `BasicLinear` | 45→64 | 2,944 |
+| `MHA` | d=64，8 heads | 16,640 |
+| actor MLP | 199→512→256→128→12 | 268,172 |
+| **actor 合计** | | **312,633** |
+
+结构对照：
+
+| 维度 | 教师 Stage1–3 | Stage4 学生 |
+|---|---|---|
+| 本体输入 | `proprioception` 45×3=135（展平历史） | `proprioception_noised` 45×10，LSIO 长/短双分支 |
+| 地形输入 | `mapScans` 17×11×3=561，50 Hz 特权高度图 | `mid360_depth` 5761（32×180 range + age），10 Hz |
+| state embedding | `BasicLinear(45→64)`，仅最新帧 | LSIO 10 帧融合 → 64 |
+| terrain tokens | ScanCNN(z)+xyz → 187×64 | DepthTokenEncoder → 187×64，再经 predictor 输出 50 Hz |
+| map embedding | 单头 MHA（Q=state，K/V=tokens）→ 64 | SlotMiTA（8 slots，top-k 8）→ 64 |
+| actor 输入 | 135 proprio + 64 map = 199 | 64 state + 64 map = 128 |
+| actor MLP | 512→256→128 | 512→256→128（同宽） |
+| 可部署性 | 依赖 50 Hz 特权高度图 | 仅本体 + 10 Hz Mid360 |
+| 参数量 | 665,414 | 567,372（actor 路径） |
+
+学生 actor 路径比教师 actor 多约 81.5%（567k vs 313k），增量主要来自 LSIO
+（91k）与 TerrainTokenPredictor（125k）；教师侧的 `ScanCNNEncoder + MHA`
+（41.5k）比学生的 `DepthTokenEncoder + Predictor + SlotMiTA`（244.4k）轻，
+但学生的地形输入不依赖特权高度图，这是部署可用的代价。
 
 ---
 
@@ -376,10 +452,11 @@ Stage2（S2 地形，低速前向，宽域随机化，教师 PPO）
 Stage3（S2 地形，全向运动，教师 PPO）
    │ Stage3 teacher checkpoint
    ▼
-Stage4（Mid360 深度图 → 高程补全 + LSIO + SlotMiTA 学生蒸馏）
+Stage4（10Hz Mid360 range image → DepthTokenEncoder → 50Hz Token Predictor
+        + LSIO + SlotMiTA 学生蒸馏）
    ├─ 加载并冻结 Stage3 教师
    ├─ 学生驱动全部环境
-   ├─ PPO + 动作/状态/map 三点对齐 + 补全监督
+   ├─ PPO + 动作/状态/map/token 四点对齐
    └─ 产出可部署学生策略
 ```
 
@@ -426,8 +503,8 @@ Stage4（Mid360 深度图 → 高程补全 + LSIO + SlotMiTA 学生蒸馏）
   `state_embedding` 在 187 个地形 token 上的关注分布，写回 `base_map_scanner`。
 - Stage4 学生：`SlotMiTAEncoder` 返回的局部路由注意力被 scatter 回
   `base_map_scanner`，形状为 `[B,H,1,P]`，兼容既有 `_set_vis_attention` 接口。
-- 补全网络置信度表示高程预测可信度，body mask 表示自遮挡像素；两者在 Play
-  时可进一步可视化为感知不确定性来源。
+- 深度 token 的支撑掩码（`depth > 0` 的池化结果）表示当前 360° 视场内哪些
+  地形格有有效观测；masked attention 与 token 对齐损失都只在这些格上生效。
 
 ---
 
@@ -440,12 +517,12 @@ Stage4（Mid360 深度图 → 高程补全 + LSIO + SlotMiTA 学生蒸馏）
 | `agents/rsl_rl_distillation_cfg_attention_walk_mid360_depth_10hz.py` | Stage4 学生蒸馏配置 |
 | `go2/__init__.py` | 任务注册 |
 | `rsl_rl/modules/actor_critic_attention.py` | 旧教师网络与状态/地图编码导出 |
-| `rsl_rl/networks/terrain_local_encoder.py` | 学生 grid 地形局部编码器 |
 | `rsl_rl/networks/lsio_encoder.py` | 学生 10 帧本体 LSIO 编码器 |
+| `rsl_rl/networks/depth_token_encoder.py` | 10Hz Mid360 range image → 187×64 地形 token |
+| `rsl_rl/networks/terrain_token_predictor.py` | state+action+age 条件化的 50Hz token 预测 |
 | `rsl_rl/networks/slot_mita_encoder.py` | 学生 SlotMiTA 统一注意力融合 |
-| `rsl_rl/networks/mid360_elevation_completion.py` | 深度图 + 50Hz 状态 → 2.5D 高程补全网络 |
 | `rsl_rl/modules/student_attention_mid360.py` | 学生策略 |
-| `rsl_rl/algorithms/attention_distillation.py` | PPO + 动作/状态/map/补全蒸馏 |
+| `rsl_rl/algorithms/attention_distillation.py` | PPO + 动作/状态/map/token 蒸馏 |
 | `rsl_rl/runners/attention_distillation_runner.py` | Stage4 runner |
 | `source/isaaclab_rl/isaaclab_rl/rsl_rl/rl_cfg_attention.py` | 旧教师策略配置类 |
 | `source/isaaclab_rl/isaaclab_rl/rsl_rl/rl_cfg_attention_mid360.py` | 学生策略与蒸馏配置类 |
@@ -456,16 +533,14 @@ Stage4（Mid360 深度图 → 高程补全 + LSIO + SlotMiTA 学生蒸馏）
 
 ## 八、当前状态与待验证项
 
-- 静态管线检查：12 项通过。
-- 纯 PyTorch 蒸馏/补全测试：5 项通过。
+- 静态管线检查 + 纯 PyTorch 蒸馏测试：8 项通过。
 - Stage1 旧教师结构已通过 Isaac Sim headless 冒烟。
 - 旧 Attention Walk Stage3 checkpoint 已实际加载为冻结教师，动作、状态编码、
-  地图编码三类对齐接口均正常。
-- 补全网络状态条件化（50Hz 状态 + 10Hz 深度 → 50Hz 高程）、LSIO 历史缩减为
-  10 步、补全网络瘦身均已通过本机 Stage4 headless 冒烟。
-- 修复 Mid360 深度图未命中射线 NaN 污染（`nan_to_num`），update 阶段不再出现
-  BCE `device-side assert`；同时复用 update 内的学生嵌入缓存，避免补全网络在
-  `act` 与 `get_student_map_embedding` 中重复前向。
+  地图编码、terrain token 四类对齐接口均正常。
+- Stage4 深度 token 路径（10Hz range image → 187×64 tokens → 50Hz predictor →
+  SlotMiTA）已通过 16/32/64 环境 headless 冒烟，每次均包含真实 update 与 backward。
+- 显存：64 环境 4 个迭代峰值稳定在 1.30 GiB allocated / 1.47 GiB reserved，
+  无逐迭代增长；训练日志已恢复 rsl_rl 标准 `Learning iteration` 区块并逐迭代 flush。
 - 仍需在服务器执行：Stage1–3 当前形态的完整重训、Stage4 长时蒸馏、回放导出，
   以及旧 `Go2-Loco-Attention-Walk` 任务回归。
 

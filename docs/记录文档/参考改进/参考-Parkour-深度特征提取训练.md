@@ -152,7 +152,7 @@ DepthOnlyFCBackbone58x87 (CNN骨干)  →  RecurrentDepthBackbone (时序融合)
 
 ## 六、对本项目的启示（对照 GRU 失败分析）
 
-本项目 GRU 方案失败的核心原因之一，正是**没有照搬 Parkour 的真实训练方式**：
+本项目**早期 GRU 版本**效果不佳的核心原因之一，正是**没有照搬 Parkour 的真实训练方式**；该结论不适用于修复 USD 与训练管线后的新 GRU 实现：
 
 | Parkour 实际做法 | 本项目 GRU 方案（失败实现） |
 |------------------|------------------------------|
@@ -162,8 +162,8 @@ DepthOnlyFCBackbone58x87 (CNN骨干)  →  RecurrentDepthBackbone (时序融合)
 | GRU 配合 `detach_hidden_states` + 足够 rollout 长度 | `gradient_length=1` 截断时序梯度 |
 | 低帧率（update_interval=5）配套设计 | 10Hz 深度但 `depth_image_age` 被丢弃（后已补上） |
 
-若后续仍需时序能力，应优先按 Parkour 的**注入点对齐 + BC** 路线完整实现，而不是补做未兑现的显式 latent 损失（详见 `失败分析-Go2-Mid360Depth-10Hz-GRU-时序融合.md`）。
+若后续仍需时序能力，应优先按 Parkour 的**注入点对齐 + BC** 路线完整实现，而不是补做未兑现的显式 latent 损失（详见 `阶段性复盘-Go2-Mid360Depth-10Hz-GRU-早期实现问题与后续修复.md`）。该复盘记录的是修复前版本；后续修复 USD 和训练管线后，GRU 管线已达到约 5.5。
 
 ---
 
-*相关参考：`docs/go2_analysis_docs/失败分析-Go2-Mid360Depth-10Hz-GRU-时序融合.md`、`docs/go2_analysis_docs/优势分析-Go2-Mid360Depth-10Hz-CNN特征提取.md`*
+*相关参考：`docs/记录文档/训练总结/阶段性复盘-Go2-Mid360Depth-10Hz-GRU-早期实现问题与后续修复.md`、`docs/记录文档/训练总结/优势分析-Go2-Mid360Depth-10Hz-CNN特征提取.md`*

@@ -20,6 +20,8 @@ from .scan_cnn_encoder import ScanCNNEncoder
 from .depth_image_encoder import DepthImageEncoder
 from .teacher_encoders import HeightScanEncoder, PrivilegeEncoder
 from .student_depth_cnn import StudentDepthCNN
+from .depth_token_encoder import DepthTokenEncoder
+from .terrain_token_predictor import TerrainTokenPredictor
 from .scan_encoder import ScanEncoder
 
 __all__ = [
@@ -40,5 +42,7 @@ __all__ = [
     "HeightScanEncoder",
     "PrivilegeEncoder",
     "StudentDepthCNN",
+    "DepthTokenEncoder",
+    "TerrainTokenPredictor",
     "ScanEncoder",
 ]

@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Pure-PyTorch tests for the Mid360 elevation-completion student path."""
+"""Pure-PyTorch tests for legacy completion blocks and direct depth-token students."""
 
 from __future__ import annotations
 
@@ -33,13 +33,12 @@ def test_elevation_completion_shapes_and_grad() -> None:
 def _make_obs(batch: int) -> TensorDict:
     return TensorDict(
         {
-            "proprioception_noised": torch.randn(batch, 20, 42),
-            "mid360_depth_image": torch.randn(batch, 32, 180, 4),
+            "proprioception_noised": torch.randn(batch, 10, 45),
+            "mid360_depth": torch.cat((torch.rand(batch, 32 * 180), torch.rand(batch, 1)), dim=-1),
             "mapScans": torch.randn(batch, 17 * 11 * 3),
             "proprioception": torch.randn(batch, 135),
             "privileged": torch.randn(batch, 12),
             "mapScansCritic": torch.randn(batch, 17 * 11),
-            "mid360_body_label": torch.rand(batch, 32, 180).round(),
         },
         batch_size=[batch],
     )
@@ -48,7 +47,7 @@ def _make_obs(batch: int) -> TensorDict:
 def test_student_depth_image_forward() -> None:
     obs = _make_obs(2)
     obs_groups = {
-        "policy": ["proprioception_noised", "mid360_depth_image"],
+        "policy": ["proprioception_noised", "mid360_depth"],
         "critic": ["proprioception", "mapScansCritic", "privileged"],
         "teacher_basic": ["proprioception"],
         "teacher_scan": ["mapScans"],
@@ -57,14 +56,15 @@ def test_student_depth_image_forward() -> None:
         obs,
         obs_groups,
         num_actions=12,
-        depth_obs_group="mid360_depth_image",
+        depth_obs_group="mid360_depth",
         teacher_scan_group="mapScans",
         proprio_obs_group="proprioception_noised",
         scan_size_x=17,
         scan_size_y=11,
         scan_channels=3,
-        history_length=20,
+        history_length=10,
         command_dim=3,
+        action_dim=12,
         slot_num_slots=4,
         slot_top_k=8,
     )
@@ -72,12 +72,6 @@ def test_student_depth_image_forward() -> None:
     with torch.no_grad():
         action = policy.act_inference(obs)
     assert action.shape == (2, 12)
-    assert policy.last_teacher_grid.shape == (2, 11, 17, 3)
-    assert policy.last_predicted_elevation.shape == (2, 11, 17)
-    assert policy.body_mask.shape == (2, 32 * 180)
-
-    # Switching to the predicted grid must gate tokens by the confidence mask.
-    policy.use_teacher_grid = False
-    with torch.no_grad():
-        action = policy.act_inference(obs)
-    assert action.shape == (2, 12)
+    assert policy.get_student_terrain_tokens(obs).shape == (2, 11 * 17, 64)
+    assert policy.terrain_token_mask is not None
+    assert policy.terrain_token_mask.shape == (2, 11 * 17)

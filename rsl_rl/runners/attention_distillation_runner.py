@@ -31,7 +31,7 @@ class AttentionDistillationRunner:
         self.env = env
         self.num_steps_per_env = self.cfg["num_steps_per_env"]
         self.save_interval = self.cfg["save_interval"]
-        self.print_interval = self.cfg.get("print_interval", 100)
+        self.print_interval = max(1, int(self.cfg.get("print_interval", 1)))
 
         obs = self.env.get_observations()
         self.alg = self._construct_algorithm(obs)
@@ -97,6 +97,8 @@ class AttentionDistillationRunner:
 
         obs = self.env.get_observations().to(self.device)
         self.alg.policy.train()
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
         rewbuffer = deque(maxlen=100)
         lenbuffer = deque(maxlen=100)
         cur_reward_sum = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
@@ -128,11 +130,22 @@ class AttentionDistillationRunner:
             loss_dict = self.alg.update()
             learn_time = time.time() - start
             self.current_learning_iteration = iteration
+            self.tot_timesteps += self.num_steps_per_env * self.env.num_envs
+            self.tot_time += collection_time + learn_time
 
-            if iteration % self.print_interval == 0:
-                print(
-                    f"[TRAIN] iter {iteration} | "
-                    + " | ".join(f"{key}: {value:.4f}" for key, value in loss_dict.items())
+            if iteration % self.print_interval == 0 or iteration == tot_iter - 1:
+                self.log(
+                    {
+                        "it": iteration,
+                        "tot_iter": tot_iter,
+                        "start_iter": start_iter,
+                        "num_learning_iterations": num_learning_iterations,
+                        "collection_time": collection_time,
+                        "learn_time": learn_time,
+                        "loss_dict": loss_dict,
+                        "rewbuffer": rewbuffer,
+                        "lenbuffer": lenbuffer,
+                    }
                 )
 
             if self.log_dir is not None and self.writer is not None:
@@ -145,6 +158,11 @@ class AttentionDistillationRunner:
                     self.writer.add_scalar("Train/mean_episode_length", statistics.mean(lenbuffer), iteration)
                 self.writer.add_scalar("Perf/collection_time", collection_time, iteration)
                 self.writer.add_scalar("Perf/learning_time", learn_time, iteration)
+                self.writer.add_scalar(
+                    "Perf/total_fps",
+                    int(self.num_steps_per_env * self.env.num_envs / max(collection_time + learn_time, 1.0e-9)),
+                    iteration,
+                )
                 if iteration % self.save_interval == 0:
                     self.save(os.path.join(self.log_dir, f"model_{iteration}.pt"))
 
@@ -154,6 +172,46 @@ class AttentionDistillationRunner:
         if self.log_dir is not None:
             self.save(os.path.join(self.log_dir, f"model_{self.current_learning_iteration}.pt"))
 
+    def log(self, locs: dict, width: int = 80, pad: int = 35) -> None:
+        """Print one training iteration in the standard rsl_rl block layout."""
+        collection_size = self.num_steps_per_env * self.env.num_envs
+        iteration_time = locs["collection_time"] + locs["learn_time"]
+
+        mean_std = self.alg.policy.action_std.mean()
+        fps = int(collection_size / max(iteration_time, 1.0e-9))
+
+        header = f" \033[1m Learning iteration {locs['it']}/{locs['tot_iter']} \033[0m "
+        log_string = f"{'#' * width}\n{header.center(width, ' ')}\n\n"
+        log_string += (
+            f"{'Computation:':>{pad}} {fps:.0f} steps/s "
+            f"(collection: {locs['collection_time']:.3f}s, learning {locs['learn_time']:.3f}s)\n"
+        )
+        log_string += f"{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n"
+        for key, value in locs["loss_dict"].items():
+            log_string += f"{f'Mean {key} loss:':>{pad}} {value:.4f}\n"
+        if locs["rewbuffer"]:
+            log_string += f"{'Mean reward:':>{pad}} {statistics.mean(locs['rewbuffer']):.2f}\n"
+            log_string += f"{'Mean episode length:':>{pad}} {statistics.mean(locs['lenbuffer']):.2f}\n"
+
+        log_string += f"{'-' * width}\n"
+        log_string += f"{'Total timesteps:':>{pad}} {self.tot_timesteps}\n"
+        log_string += f"{'Iteration time:':>{pad}} {iteration_time:.2f}s\n"
+        log_string += f"{'Time elapsed:':>{pad}} {time.strftime('%H:%M:%S', time.gmtime(self.tot_time))}\n"
+        remaining = locs["tot_iter"] - locs["it"] - 1
+        if remaining > 0:
+            completed = locs["it"] - locs["start_iter"] + 1
+            eta = self.tot_time / max(completed, 1) * remaining
+            log_string += f"{'ETA:':>{pad}} {time.strftime('%H:%M:%S', time.gmtime(eta))}\n"
+        if torch.cuda.is_available():
+            gib = 1024.0**3
+            log_string += (
+                f"{'Peak CUDA memory:':>{pad}} "
+                f"{torch.cuda.max_memory_allocated() / gib:.2f} GiB allocated / "
+                f"{torch.cuda.max_memory_reserved() / gib:.2f} GiB reserved\n"
+            )
+
+        print(log_string, flush=True)
+
     def save(self, path: str, infos: dict | None = None) -> None:
         torch.save(
             {
@@ -161,10 +219,6 @@ class AttentionDistillationRunner:
                 "optimizer_state_dict": self.alg.optimizer.state_dict(),
                 "iter": self.current_learning_iteration,
                 "infos": infos,
-                "use_teacher_grid": bool(self.alg.policy.use_teacher_grid),
-                "completion_ema": self.alg.completion_ema,
-                "hold_counter": self.alg.hold_counter,
-                "update_count": self.alg.update_count,
             },
             path,
         )
@@ -176,14 +230,7 @@ class AttentionDistillationRunner:
             self.alg.optimizer.load_state_dict(loaded["optimizer_state_dict"])
         if resumed:
             self.current_learning_iteration = loaded["iter"]
-            if "use_teacher_grid" in loaded:
-                self.alg.policy.use_teacher_grid = bool(loaded["use_teacher_grid"])
-            if "completion_ema" in loaded:
-                self.alg.completion_ema = loaded["completion_ema"]
-            if "hold_counter" in loaded:
-                self.alg.hold_counter = loaded["hold_counter"]
-            if "update_count" in loaded:
-                self.alg.update_count = loaded["update_count"]
+            self.tot_timesteps = self.current_learning_iteration * self.num_steps_per_env * self.env.num_envs
         return loaded.get("infos", {})
 
     def get_inference_policy(self, device: str | None = None):
@@ -195,10 +242,6 @@ class AttentionDistillationRunner:
     @property
     def mha_attention_weights(self) -> torch.Tensor:
         return self.alg.policy.mha_attention_weights
-
-    @property
-    def body_mask_weights(self) -> torch.Tensor:
-        return self.alg.policy.body_mask
 
     def add_git_repo_to_log(self, repo_file_path: str) -> None:
         self.git_status_repos.append(repo_file_path)

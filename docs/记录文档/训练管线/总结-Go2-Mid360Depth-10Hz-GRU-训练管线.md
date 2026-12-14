@@ -1,8 +1,8 @@
 # 总结：Go2-Mid360Depth-10Hz-GRU 训练管线现状
 
-> **日期**: 2026-12-06
+> **日期**: 2026-12-06；**更新**: 2026-12-14
 > **范围**: Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU 环境当前的配置、底层架构与训练流程
-> **状态**: v0.1.9 三阶段管线；Stage1/2 为教师 PPO，Stage3 为学生蒸馏
+> **状态**: v0.1.9 三阶段管线已跑通；Stage1/2 为教师 PPO，Stage3 为学生蒸馏。修复 USD 模型并完成后续训练管线修复后，GRU 学生地形等级已达到约 **5.5**。
 
 ---
 
@@ -239,9 +239,9 @@ Stage3（修复版 Mid360 Go2，DistillationAlign 学生蒸馏）
 - **学生续训**：`load_state_dict` 的 student 分支为 `strict=True`，续训时保持配置一致，中途改配置会导致加载失败；
 - **部署前验证**：GRU 学生策略的 JIT/ONNX 导出支持需确认（`play.py` 已正确重置 done 环境 hidden state）；
 - **已知噪声源**：深度图含机器人自身肢体/负载自遮挡像素，CNN 需自行忽略；当前 `dropout_prob=0.0`，如需传感器鲁棒性可酌情开 0.05；
-- **验证**：需在训练主机重训 Stage1–3（新教师架构）→ Stage4'（对齐蒸馏），对比 base 学生 4.7 与教师上限 5.0；
+- **验证**：Stage1–3 与对齐蒸馏已完成训练；修复 USD 和管线后 GRU 学生达到约 5.5。后续仍建议按相同评测协议与 base 学生、教师做正式对照；
 - **checkpoint 兼容性**：新教师/学生结构与旧版不兼容，旧 GRU checkpoint 无法复用；base 环境管线不受影响。
 
 ---
 
-*关联文档：`Go2参考改进/参考-Parkour-GRU方案训练改进.md`、`Go2参考改进/参考-Parkour-深度特征提取训练.md`、`Go2训练总结/失败分析-Go2-Mid360Depth-10Hz-GRU-时序融合.md`*
+*关联文档：`Go2参考改进/参考-Parkour-GRU方案训练改进.md`、`Go2参考改进/参考-Parkour-深度特征提取训练.md`、`Go2训练总结/阶段性复盘-Go2-Mid360Depth-10Hz-GRU-早期实现问题与后续修复.md`*

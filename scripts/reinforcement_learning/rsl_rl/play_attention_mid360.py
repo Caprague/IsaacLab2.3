@@ -116,12 +116,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfgAttention):
                     values = attention.clamp(min=0.0)
                     row_max = values.max(dim=1, keepdim=True)[0].clamp_min(1.0)
                     sensor._set_vis_attention(torch.round((values / row_max) * 100).long().flatten())
-            # Visualize the completion network's self-occlusion mask on the LiDAR.
-            if agent_cfg.class_name == "AttentionDistillationRunner":
-                body_mask = runner.body_mask_weights
-                lidar = env.unwrapped.scene._sensors.get("head_mid360_scanner")
-                if lidar is not None and hasattr(lidar, "_set_vis_attention") and body_mask.numel() > 1:
-                    lidar._set_vis_attention((body_mask.clamp(min=0.0) * 100).long())
             obs, _, _, _ = env.step(actions)
         if args_cli.video:
             timestep += 1

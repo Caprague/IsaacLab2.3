@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""TorchScript exporter for the AME-2 Mid360 student policy."""
+"""TorchScript exporter for the direct depth-token Attention student."""
 
 from __future__ import annotations
 
@@ -14,37 +14,39 @@ import torch
 
 
 class _TorchStudentAttentionMid360Exporter(torch.nn.Module):
-    """Export the student's (proprio history, depth image) -> action mapping."""
+    """Export the deployable ``(proprio history, depth range image + age)`` policy."""
 
-    def __init__(self, policy: torch.nn.Module, conf_floor: float) -> None:
+    def __init__(self, policy: torch.nn.Module) -> None:
         super().__init__()
         self.state_encoder = copy.deepcopy(policy.student_state_encoder)
-        self.completion = copy.deepcopy(policy.student_completion)
-        self.local_encoder = copy.deepcopy(policy.student_local_encoder)
+        self.depth_encoder = copy.deepcopy(policy.student_depth_encoder)
+        self.terrain_predictor = copy.deepcopy(policy.student_terrain_predictor)
         self.terrain_encoder = copy.deepcopy(policy.student_terrain_encoder)
         self.actor = copy.deepcopy(policy.student_actor)
-        self.conf_floor = conf_floor
+        self.depth_height = policy.depth_height
+        self.depth_width = policy.depth_width
+        self.depth_channels = policy.depth_channels
+        self.depth_flat_dim = policy.depth_flat_dim
+        self.depth_aux_dim = policy.depth_aux_dim
+        self.action_dim = policy.action_dim
 
-        x2 = torch.linspace(-1.6, 1.6, policy.scan_size_x)
-        y2 = torch.linspace(-1.0, 1.0, policy.scan_size_y)
-        grid_y2, grid_x2 = torch.meshgrid(y2, x2, indexing="ij")
-        self.register_buffer("grid_x2", grid_x2)
-        self.register_buffer("grid_y2", grid_y2)
-
-    def forward(self, proprio: torch.Tensor, depth_image: torch.Tensor) -> torch.Tensor:
+    def forward(self, proprio: torch.Tensor, depth_flat: torch.Tensor) -> torch.Tensor:
         state_embedding = self.state_encoder(proprio)
-        depth = depth_image.permute(0, 3, 1, 2).contiguous()
-        elevation, confidence, _ = self.completion(depth)
+        depth = depth_flat[:, : self.depth_flat_dim].view(
+            -1, self.depth_height, self.depth_width, self.depth_channels
+        )
+        depth = depth.permute(0, 3, 1, 2).contiguous()
+        depth_aux = depth_flat[:, self.depth_flat_dim : self.depth_flat_dim + self.depth_aux_dim]
+        previous_action = proprio[:, -1, -self.action_dim :]
 
-        batch_size = elevation.shape[0]
-        x = self.grid_x2.unsqueeze(0).unsqueeze(-1).expand(batch_size, -1, -1, -1)
-        y = self.grid_y2.unsqueeze(0).unsqueeze(-1).expand(batch_size, -1, -1, -1)
-        grid = torch.cat((x, y, elevation.unsqueeze(-1)), dim=-1)
-
-        local_features = self.local_encoder(grid)
-        local_features = local_features * confidence.reshape(batch_size, -1, 1)
-        valid = (confidence > self.conf_floor).reshape(batch_size, -1)
-        map_embedding, _ = self.terrain_encoder(local_features, state_embedding, point_mask=valid)
+        depth_tokens, token_mask = self.depth_encoder(depth)
+        terrain_tokens = self.terrain_predictor(
+            depth_tokens,
+            state_embedding,
+            previous_action,
+            depth_aux,
+        )
+        map_embedding, _ = self.terrain_encoder(terrain_tokens, state_embedding, point_mask=token_mask)
         return self.actor(torch.cat((state_embedding, map_embedding), dim=-1))
 
 
@@ -56,7 +58,7 @@ def export_policy_as_attention_mid360(
     """Export the student policy to a TorchScript file."""
     os.makedirs(path, exist_ok=True)
     output_path = os.path.join(path, filename)
-    exporter = _TorchStudentAttentionMid360Exporter(policy, policy.completion_conf_floor).to("cpu")
+    exporter = _TorchStudentAttentionMid360Exporter(policy).to("cpu")
     scripted = torch.jit.script(exporter)
     scripted.save(output_path)
     return output_path

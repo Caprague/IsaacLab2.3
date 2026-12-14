@@ -514,4 +514,4 @@ dagger_intervention_recovery_steps = 5
 - `总结-Go2-Mid360Depth-10Hz-GRU-训练管线.md`
 - `参考-Parkour-GRU方案训练改进.md`
 - `参考-Parkour-深度特征提取训练.md`
-- `失败分析-Go2-Mid360Depth-10Hz-GRU-时序融合.md`
+- `阶段性复盘-Go2-Mid360Depth-10Hz-GRU-早期实现问题与后续修复.md`

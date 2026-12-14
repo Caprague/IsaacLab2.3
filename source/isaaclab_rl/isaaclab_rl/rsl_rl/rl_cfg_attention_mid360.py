@@ -57,12 +57,12 @@ class RslRlOnPolicyRunnerCfgAttentionAME2(RslRlBaseRunnerCfgAttention):
 
 @configclass
 class RslRlAttentionDistillationPolicyCfg:
-    """Policy configuration for the deployable AME-2 student."""
+    """Policy configuration for the direct depth-token AME-2 student."""
 
     class_name: str = "StudentAttentionAME2"
 
     init_noise_std: float = MISSING
-    depth_obs_group: str = "mid360_depth_image"
+    depth_obs_group: str = "mid360_depth"
     teacher_scan_group: str = "mapScans"
     proprio_obs_group: str = "proprioception_noised"
     scan_size_x: int = 17
@@ -77,24 +77,17 @@ class RslRlAttentionDistillationPolicyCfg:
     slot_routed_slots: int = 1
     slot_layers: int = 1
     slot_dropout: float = 0.05
-    terrain_positional_dim: int = 16
-    terrain_cnn_channels: tuple[int, ...] = (8, 48)
-    terrain_kernel_size: int = 5
-    terrain_use_fusion: bool = False
     history_length: int = 20
     command_dim: int = 3
+    action_dim: int = 12
     lsio_conv_channels: int = 16
     lsio_kernel_size: int = 5
     lsio_long_dim: int = 64
     lsio_short_dim: int = 60
-    completion_in_channels: int = 4
-    completion_image_h: int = 32
-    completion_image_w: int = 180
-    completion_encoder_channels: tuple[int, ...] = (32, 64, 128)
-    completion_bottleneck_dim: int = 128
-    completion_coord_dim: int = 16
-    completion_state_cond_dim: int = 32
-    completion_conf_floor: float = 0.05
+    terrain_predictor_hidden_dim: int = 128
+    depth_height: int = 32
+    depth_width: int = 180
+    depth_channels: int = 1
     actor_hidden_dims: list[int] = MISSING
     critic_hidden_dims: list[int] = MISSING
     teacher_hidden_dims: list[int] = MISSING
@@ -103,7 +96,7 @@ class RslRlAttentionDistillationPolicyCfg:
 
 @configclass
 class RslRlAttentionDistillationAlgorithmCfg:
-    """Algorithm configuration for PPO + action + embedding distillation."""
+    """Algorithm configuration for PPO + action/state/map/token distillation."""
 
     class_name: str = "AttentionDistillation"
 
@@ -124,16 +117,7 @@ class RslRlAttentionDistillationAlgorithmCfg:
     embed_distill_weight: float = 1.0
     loss_type: str = "mse"
     optimizer: str = "adam"
-    completion_grid_weight: float = 1.0
-    completion_body_weight: float = 0.1
-    completion_conf_weight: float = 0.5
-    completion_conf_error_margin: float = 0.1
-    completion_switch_warmup_iters: int = 500
-    completion_switch_threshold: float = 0.05
-    completion_switch_ema_decay: float = 0.99
-    completion_switch_min_hold_iters: int = 100
-    teacher_scan_group: str = "mapScans"
-    body_label_group: str = "mid360_body_label"
+    terrain_token_weight: float = 1.0
 
 
 @configclass

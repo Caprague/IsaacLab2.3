@@ -15,9 +15,8 @@ from rsl_rl.modules import StudentAttentionAME2
 def _make_observation(num_envs: int = 2) -> TensorDict:
     return TensorDict(
         {
-            "proprioception_noised": torch.randn(num_envs, 20, 42),
-            "mid360_depth_image": torch.randn(num_envs, 32, 180, 4),
-            "mid360_body_label": torch.rand(num_envs, 32, 180).round(),
+            "proprioception_noised": torch.randn(num_envs, 10, 45),
+            "mid360_depth": torch.cat((torch.rand(num_envs, 32 * 180), torch.rand(num_envs, 1)), dim=-1),
             "proprioception": torch.randn(num_envs, 135),
             "privileged": torch.randn(num_envs, 30),
             "mapScans": torch.randn(num_envs, 17 * 11 * 3),
@@ -29,7 +28,7 @@ def _make_observation(num_envs: int = 2) -> TensorDict:
 
 def _make_policy(obs: TensorDict) -> StudentAttentionAME2:
     obs_groups = {
-        "policy": ["proprioception_noised", "mid360_depth_image"],
+        "policy": ["proprioception_noised", "mid360_depth"],
         "critic": ["proprioception", "mapScansCritic", "privileged"],
         "teacher_basic": ["proprioception"],
         "teacher_scan": ["mapScans"],
@@ -65,7 +64,8 @@ def test_student_attention_forward_and_teacher_load() -> None:
     assert teacher_action.shape == (2, 12)
     assert student_embedding.shape == (2, 64)
     assert teacher_embedding.shape == (2, 64)
-    assert policy.body_mask.shape == (2, 32 * 180)
+    assert policy.get_student_terrain_tokens(obs).shape == (2, 17 * 11, 64)
+    assert policy.get_teacher_terrain_tokens(obs).shape == (2, 17 * 11, 64)
     assert not policy.loaded_teacher
 
     resumed = policy.load_state_dict(policy.teacher.state_dict())
@@ -110,9 +110,7 @@ def test_attention_distillation_update() -> None:
     assert "action_distillation" in loss_dict
     assert "state_alignment" in loss_dict
     assert "embedding_alignment" in loss_dict
-    assert "completion_grid" in loss_dict
-    assert "completion_body" in loss_dict
-    assert "completion_conf" in loss_dict
+    assert "terrain_token_alignment" in loss_dict
     assert all(torch.isfinite(torch.tensor(value)) for value in loss_dict.values())
 
 
@@ -124,7 +122,8 @@ def test_optimizer_scope_and_teacher_restore() -> None:
 
     optimizer_ids = {id(parameter) for group in algorithm.optimizer.param_groups for parameter in group["params"]}
     names_in_optimizer = [name for name, parameter in policy.named_parameters() if id(parameter) in optimizer_ids]
-    assert any(name.startswith("student_completion.") for name in names_in_optimizer)
+    assert any(name.startswith("student_depth_encoder.") for name in names_in_optimizer)
+    assert any(name.startswith("student_terrain_predictor.") for name in names_in_optimizer)
     assert not any(name.startswith("teacher.") for name in names_in_optimizer)
 
     # A student-style checkpoint contains both student_* and teacher.* keys.  Loading

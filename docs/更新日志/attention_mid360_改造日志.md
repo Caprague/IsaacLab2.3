@@ -1,5 +1,71 @@
 # Attention-Mid360Depth-10Hz 管线改造日志
 
+## 2026-12-14：v0.2.0 Stage4 改为直接深度 token + JEPA 式对齐
+
+- 深度输入改为与 GRU 管线一致的 `mid360_grid_depth_image`：
+  单通道 32×180 log-range 图像加 `depth_image_age`，展平为 `[B,5761]`。
+- 删除 Stage4 的 teacher-grid / predicted-grid 硬切换、显式高程补全、
+  confidence/body-mask 损失和补全误差课程。
+- 新增 `DepthTokenEncoder`：复用 GRU 深度 CNN 的方位循环卷积骨干，
+  保留空间特征并输出 `[B,187,64]` depth tokens。
+- 新增 `TerrainTokenPredictor`：使用 LSIO state、上一动作和 depth age，
+  在 50 Hz 控制步预测 state-conditioned terrain tokens。
+- 新增冻结教师 token 目标：教师 `mapScans` 经 `ScanCNNEncoder` 生成
+  `[B,187,64]` tokens，学生用 masked cosine 损失对齐，不重建稠密高程。
+- 保留 `state_embedding -> SlotMiTAEncoder(map tokens, state) -> map_embedding
+  -> actor` 注入结构，学生策略始终使用深度 token 路径。
+- Stage4 配置调整为 `num_steps_per_env=60`、3 epochs、32 mini-batches、
+  学习率 `5e-4`，新增 `terrain_token_weight=1.0`。
+- `AttentionDistillation` 日志字段改为 `value_function / surrogate / entropy /
+  action_distillation / state_alignment / embedding_alignment /
+  terrain_token_alignment`。
+- TorchScript 导出接口改为 `(proprio_history, mid360_depth)`，不再回退教师地图。
+- 验证：8 项纯 PyTorch/静态测试通过；Stage4 env headless 观测为
+  `mid360_depth=(B,5761)`；8 环境 1-iteration 蒸馏成功；JIT 导出输出 `(B,12)`
+  并通过重新加载前向。
+
+### 旧教师 checkpoint 兼容性与显存冒烟（2026-12-14）
+
+新管线尚未训练 Stage1~3 教师，因此用旧版 `Go2-Loco-Attention-Walk` 教师
+（`logs/rsl_rl/Go2-Loco-Attention-Walk/2026-01-24_03-46-46/model_42000.pt`）
+做兼容性冒烟。该 checkpoint 无 `env_stage` 元数据，`train_attention_mid360.py`
+会走 legacy 分支跳过 stage 校验，教师权重按 `strict=False` 载入。
+
+冒烟命令（16 / 64 环境各一次，均含完整 rollout + update + backward）：
+
+```bash
+TERM=xterm ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train_attention_mid360.py \
+  --task Go2-Loco-Attention-Walk-Mid360Depth-10Hz-Stage4Student \
+  --agent rsl_rl_distillation_cfg_entry_point --headless \
+  --num_envs 64 --max_iterations 1 \
+  --run_name <run_name> \
+  --load_run 2026-01-24_03-46-46 --checkpoint model_42000.pt \
+  agent.teacher_experiment_name=Go2-Loco-Attention-Walk
+```
+
+| 配置 | 迭代耗时 | 吞吐 | 峰值 allocated | 峰值 reserved | 损失 |
+|---|---|---|---|---|---|
+| 16 env × 1 iter | 6.39 s | 150 steps/s | 0.35 GiB | 0.41 GiB | 全部有限 |
+| 64 env × 1 iter | 10.04 s | 382 steps/s | 1.30 GiB | 1.47 GiB | 全部有限 |
+| 64 env × 4 iter | 7.8~10.3 s/iter | 374~493 steps/s | 1.30 GiB | 1.47 GiB | 全部有限 |
+
+- 4 个连续迭代的峰值显存完全持平，未观察到逐迭代增长，说明 rollout 存储与
+  自动求导图没有跨迭代滞留；按 64 环境约 20 MiB/env 估算，云端 1024 环境
+  约 20 GiB，可在 24 GiB 以上显卡留出余量，但仍建议先用 256/512 环境起步。
+- `terrain_token_alignment` 由 0.400 降到 0.237，token 对齐在 4 个迭代内即开始下降。
+- 早期 `action_distillation` 由 2.75 升到 4.15，属于深度 token 路径刚接入时的
+  短程波动，需在正式训练的前 100 迭代观察是否回落。
+
+### 训练日志格式恢复
+
+- `AttentionDistillationRunner` 终端输出恢复为 rsl_rl 标准区块：
+  `Learning iteration i/N`、`Computation: steps/s (collection/learning)`、
+  `Mean action noise std`、各损失项、`Mean reward`、`Mean episode length`、
+  `Total timesteps`、`Iteration time`、`Time elapsed`、`ETA`。
+- 追加 `Peak CUDA memory`（allocated / reserved）一行，便于大批次迁移前评估显存。
+- 每次迭代均执行 `print(..., flush=True)`，`print_interval` 默认 1，
+  确保每次运行都能实时刷新输出；TensorBoard 同步新增 `Perf/total_fps`。
+
 ## 回滚基线
 
 - 记录时间：2026-12-10 18:27:35 CST

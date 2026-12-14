@@ -3,7 +3,8 @@
 > **日期**: 2026-08-09
 > **状态**: 方案设计，待评审后实施
 > **适用**: Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU 环境
-> **一句话结论**: 当前 GRU 方案失败的根因之一是训练管线与 Parkour 的真实做法脱节——教师侧没有"融合训练的特征编码器"（scan_encoder），学生侧没有"注入点对齐"（depth_latent 顶替教师 scan_latent 槽位）和 yaw 辅助任务。改进方向是把 GRU 方案升级为严格的 Parkour 两阶段管线：教师 PPO 阶段端到端训练特征编码器，学生蒸馏阶段对齐特征注入点与策略行为。
+> **当前状态声明**: 本文最初针对的是**早期 GRU 实现**。修复 USD 模型并完成后续管线修复后，新 GRU 训练已达到约 **5.5**，因此不能再用“GRU 方案失败”描述当前实现。下文保留为当时针对训练管线与 Parkour 做法脱节的改进建议。
+> **早期一句话结论**: 早期 GRU 效果不佳的原因之一是训练管线与 Parkour 的真实做法脱节——教师侧没有“融合训练的特征编码器”（scan_encoder），学生侧没有“注入点对齐”（depth_latent 顶替教师 scan_latent 槽位）和 yaw 辅助任务。改进方向是把 GRU 方案升级为严格的 Parkour 两阶段管线：教师 PPO 阶段端到端训练特征编码器，学生蒸馏阶段对齐特征注入点与策略行为。
 
 ---
 
@@ -130,7 +131,7 @@
 | 教师驱动 | 学生阶段教师冻结 | 冻结（`teacher_driving=False`） | 可选 DAgger |
 | 特权估计 | Estimator + DAgger 历史编码器 | 无（教师直接用 privileged） | 可选升级 |
 
-**结论**：当前 GRU 方案的失败，本质是"时序外壳"（GRU）套在了一个既没有教师特征编码器、也没有注入点对齐的残缺蒸馏管线上。
+**早期结论**：早期 GRU 版本效果不佳，本质是“时序外壳”（GRU）套在了一个既没有教师特征编码器、也没有注入点对齐的残缺蒸馏管线上。该判断只描述修复前版本；修复 USD 与训练管线后，新 GRU 已达到约 5.5。
 
 ---
 
@@ -224,11 +225,11 @@ AE 预训练步骤整体移除（`encoder_pretrain/` 已删除）。
 
 ### 验证指标
 
-- 学生地形可达等级：目标 ≥ base 的 4.7，冲刺教师上限 5.0；
+- 学生地形可达等级：早期目标为 ≥ base 的 4.7；后续修复实现已达到约 5.5；
 - 教师 scan_latent 与深度 depth_latent 的分布可视化（t-SNE/统计），确认注入点对齐有效；
 - yaw 预测误差收敛曲线；
 - 训练监控：BC loss、yaw loss、terrain level 曲线与 base 方案对照。
 
 ---
 
-*关联文档：`docs/ref_analysis_docs/参考-Parkour-深度特征提取训练.md`、`docs/go2_analysis_docs/失败分析-Go2-Mid360Depth-10Hz-GRU-时序融合.md`、`docs/go2_analysis_docs/优势分析-Go2-Mid360Depth-10Hz-CNN特征提取.md`*
+*关联文档：`docs/记录文档/参考改进/参考-Parkour-深度特征提取训练.md`、`docs/记录文档/训练总结/阶段性复盘-Go2-Mid360Depth-10Hz-GRU-早期实现问题与后续修复.md`、`docs/记录文档/训练总结/优势分析-Go2-Mid360Depth-10Hz-CNN特征提取.md`*

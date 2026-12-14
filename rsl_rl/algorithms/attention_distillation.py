@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""PPO distillation with action and map-embedding alignment for AME-2 students."""
+"""PPO distillation with action, state, map and terrain-token alignment."""
 
 from __future__ import annotations
 
@@ -38,16 +38,7 @@ class AttentionDistillation:
         embed_distill_weight: float = 1.0,
         loss_type: str = "mse",
         optimizer: str = "adam",
-        completion_grid_weight: float = 1.0,
-        completion_body_weight: float = 0.1,
-        completion_conf_weight: float = 0.5,
-        completion_conf_error_margin: float = 0.1,
-        completion_switch_warmup_iters: int = 500,
-        completion_switch_threshold: float = 0.05,
-        completion_switch_ema_decay: float = 0.99,
-        completion_switch_min_hold_iters: int = 100,
-        teacher_scan_group: str = "mapScans",
-        body_label_group: str = "mid360_body_label",
+        terrain_token_weight: float = 1.0,
         device: str = "cpu",
         **kwargs,
     ) -> None:
@@ -71,20 +62,7 @@ class AttentionDistillation:
         self.action_distill_weight = action_distill_weight
         self.state_align_weight = state_align_weight
         self.embed_distill_weight = embed_distill_weight
-        self.completion_grid_weight = completion_grid_weight
-        self.completion_body_weight = completion_body_weight
-        self.completion_conf_weight = completion_conf_weight
-        self.completion_conf_error_margin = completion_conf_error_margin
-        self.completion_switch_warmup_iters = completion_switch_warmup_iters
-        self.completion_switch_threshold = completion_switch_threshold
-        self.completion_switch_ema_decay = completion_switch_ema_decay
-        self.completion_switch_min_hold_iters = completion_switch_min_hold_iters
-        self.teacher_scan_group = teacher_scan_group
-        self.body_label_group = body_label_group
-
-        self.update_count = 0
-        self.completion_ema: float | None = None
-        self.hold_counter = 0
+        self.terrain_token_weight = terrain_token_weight
 
         loss_fns = {"mse": nn.functional.mse_loss, "huber": nn.functional.huber_loss}
         if loss_type not in loss_fns:
@@ -161,15 +139,10 @@ class AttentionDistillation:
             "action_distillation": 0.0,
             "state_alignment": 0.0,
             "embedding_alignment": 0.0,
-            "completion_grid": 0.0,
-            "completion_body": 0.0,
-            "completion_conf": 0.0,
-            "completion_grid_error": 0.0,
+            "terrain_token_alignment": 0.0,
         }
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         updates = 0
-        grid_error_sum = 0.0
-        grid_error_count = 0
 
         for (
             obs_batch,
@@ -234,32 +207,16 @@ class AttentionDistillation:
             teacher_state_embedding = self.policy.get_teacher_state_embedding(obs_batch).detach()
             state_align_loss = self.loss_fn(student_state_embedding, teacher_state_embedding)
 
-            completion_grid_loss = torch.zeros((), device=self.device)
-            completion_body_loss = torch.zeros((), device=self.device)
-            completion_conf_loss = torch.zeros((), device=self.device)
-            if self.policy.use_teacher_grid:
-                teacher_grid = self.policy.last_teacher_grid
-                target_z = teacher_grid[..., 2]
-                valid = (target_z > -2.999) & (target_z < 2.999)
-                pred_z = self.policy.last_predicted_elevation
-                if valid.any():
-                    completion_grid_loss = torch.nn.functional.l1_loss(
-                        pred_z[valid], target_z[valid], reduction="mean"
-                    )
-                    grid_error_sum += completion_grid_loss.detach().item()
-                    grid_error_count += 1
-                    conf_pred = self.policy.last_predicted_confidence
-                    conf_target = ((pred_z.detach() - target_z).abs() < self.completion_conf_error_margin).float()
-                    completion_conf_loss = torch.nn.functional.binary_cross_entropy(
-                        conf_pred[valid].clamp(1.0e-6, 1.0 - 1.0e-6), conf_target[valid]
-                    )
-
-                if self.body_label_group in obs_batch:
-                    body_label = obs_batch[self.body_label_group].float()
-                    body_pred = self.policy.body_mask_image
-                    completion_body_loss = torch.nn.functional.binary_cross_entropy(
-                        body_pred.clamp(1.0e-6, 1.0 - 1.0e-6), body_label
-                    )
+            student_tokens = self.policy.get_student_terrain_tokens(obs_batch)
+            teacher_tokens = self.policy.get_teacher_terrain_tokens(obs_batch).detach()
+            cosine = torch.nn.functional.cosine_similarity(student_tokens, teacher_tokens, dim=-1)
+            token_mask = self.policy.terrain_token_mask
+            if token_mask is None:
+                token_mask = torch.ones_like(cosine, dtype=torch.bool)
+            if token_mask.any():
+                terrain_token_loss = (1.0 - cosine[token_mask]).mean()
+            else:
+                terrain_token_loss = torch.zeros((), device=self.device)
 
             loss = (
                 surrogate_loss
@@ -268,9 +225,7 @@ class AttentionDistillation:
                 + self.action_distill_weight * action_distill_loss
                 + self.state_align_weight * state_align_loss
                 + self.embed_distill_weight * embedding_loss
-                + self.completion_grid_weight * completion_grid_loss
-                + self.completion_body_weight * completion_body_loss
-                + self.completion_conf_weight * completion_conf_loss
+                + self.terrain_token_weight * terrain_token_loss
             )
 
             self.optimizer.zero_grad()
@@ -284,44 +239,14 @@ class AttentionDistillation:
             means["action_distillation"] += action_distill_loss.item()
             means["state_alignment"] += state_align_loss.item()
             means["embedding_alignment"] += embedding_loss.item()
-            means["completion_grid"] += completion_grid_loss.item()
-            means["completion_body"] += completion_body_loss.item()
-            means["completion_conf"] += completion_conf_loss.item()
+            means["terrain_token_alignment"] += terrain_token_loss.item()
             updates += 1
 
         for key in means:
             means[key] /= updates
-        update_error = grid_error_sum / grid_error_count if grid_error_count > 0 else None
-        means["completion_grid_error"] = update_error if update_error is not None else 0.0
 
-        self._maybe_switch_grid_source(update_error)
         self.storage.clear()
         return means
-
-    def _maybe_switch_grid_source(self, error: float | None) -> None:
-        """Flip from teacher grid to predicted grid once completion is reliable."""
-        self.update_count += 1
-        if not getattr(self.policy, "use_teacher_grid", False):
-            return
-
-        if error is not None:
-            if self.completion_ema is None:
-                self.completion_ema = error
-            else:
-                self.completion_ema = (
-                    self.completion_switch_ema_decay * self.completion_ema
-                    + (1.0 - self.completion_switch_ema_decay) * error
-                )
-
-        if self.completion_ema is None or self.update_count < self.completion_switch_warmup_iters:
-            return
-
-        if self.completion_ema < self.completion_switch_threshold:
-            self.hold_counter += 1
-        else:
-            self.hold_counter = 0
-        if self.hold_counter >= self.completion_switch_min_hold_iters:
-            self.policy.use_teacher_grid = False
 
     def broadcast_parameters(self) -> None:
         torch.distributed.broadcast_object_list([self.policy.state_dict()], src=0)

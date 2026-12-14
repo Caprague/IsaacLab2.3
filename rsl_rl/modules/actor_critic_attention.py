@@ -73,6 +73,7 @@ class ActorNetworkMHA(nn.Module):
         self.register_buffer('_attention_storage', torch.zeros(1, 1), persistent=False)
         self._last_state_embedding: torch.Tensor | None = None
         self._last_map_embedding: torch.Tensor | None = None
+        self._last_terrain_tokens: torch.Tensor | None = None
 
         # Actor 主网络，将 Map Scan Feature2 和 basic x num_hist 拼接后，输入到 3 层全连接网络，输出 action
         actor_layers = []
@@ -98,6 +99,10 @@ class ActorNetworkMHA(nn.Module):
     def map_embedding(self) -> torch.Tensor:
         return self._last_map_embedding
 
+    @property
+    def terrain_tokens(self) -> torch.Tensor:
+        return self._last_terrain_tokens
+
     def forward(self, basic_obs, scan_obs):
         # # 断言检查观测维度
         # assert basic_obs.shape[1] == self.num_basic_obs, f"basic_obs 维度错误，期望 {self.num_basic_obs}，但 got {basic_obs.shape[1]}"
@@ -113,6 +118,7 @@ class ActorNetworkMHA(nn.Module):
         scan_feature1 = torch.cat([scan_obs, scan_feature1], dim=1)
         # 重塑形状，[batch_size, 64, 11, 17] -> [batch_size, 11*17, 64]
         scan_feature1 = scan_feature1.permute(0, 2, 3, 1).reshape(-1, self.scan_size_y * self.scan_size_x, self.mha_embed_dim)
+        self._last_terrain_tokens = scan_feature1
 
         # 提取最新 basic 特征，形状 [batch_size, 47] -> 添加批次维度，形状 [batch_size, 1, 47]
         basic = torch.cat([basic_obs[:, start:end] for start, end in zip(self.basic_lastest_obs_starts, self.basic_lastest_obs_ends)], dim=1).unsqueeze(1)
@@ -319,6 +325,14 @@ class ActorCriticAttention(nn.Module):
         scan_obs = self.scan_obs_normalizer(self.get_scan_obs(obs))
         self.actor(basic_obs, scan_obs)
         return self.actor.map_embedding
+
+    def get_terrain_tokens(self, obs):
+        """Return the teacher's per-cell terrain features for token distillation."""
+        with torch.no_grad():
+            basic_obs = self.basic_obs_normalizer(self.get_basic_obs(obs))
+            scan_obs = self.scan_obs_normalizer(self.get_scan_obs(obs))
+            self.actor(basic_obs, scan_obs)
+            return self.actor.terrain_tokens.detach()
 
     def get_critic_obs(self, obs):
         obs_list = []
