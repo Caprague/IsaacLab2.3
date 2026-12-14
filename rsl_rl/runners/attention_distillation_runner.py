@@ -101,6 +101,10 @@ class AttentionDistillationRunner:
             torch.cuda.reset_peak_memory_stats()
         rewbuffer = deque(maxlen=100)
         lenbuffer = deque(maxlen=100)
+        # Episode / curriculum / reward-term infos published by the env managers
+        # through `extras["log"]`. Collected per rollout step and averaged at
+        # the end of the iteration, mirroring `OnPolicyRunner`.
+        ep_infos: list[dict] = []
         cur_reward_sum = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
         cur_episode_length = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
         start_iter = self.current_learning_iteration
@@ -116,6 +120,10 @@ class AttentionDistillationRunner:
                     self.alg.process_env_step(obs, rewards, dones, extras)
                     self._visualize_attention()
                     if self.log_dir is not None:
+                        if "episode" in extras:
+                            ep_infos.append(extras["episode"])
+                        elif "log" in extras:
+                            ep_infos.append(extras["log"])
                         cur_reward_sum += rewards
                         cur_episode_length += 1
                         new_ids = (dones > 0).nonzero(as_tuple=False)
@@ -133,6 +141,8 @@ class AttentionDistillationRunner:
             self.tot_timesteps += self.num_steps_per_env * self.env.num_envs
             self.tot_time += collection_time + learn_time
 
+            ep_stats = self._reduce_episode_infos(ep_infos)
+
             if iteration % self.print_interval == 0 or iteration == tot_iter - 1:
                 self.log(
                     {
@@ -145,6 +155,7 @@ class AttentionDistillationRunner:
                         "loss_dict": loss_dict,
                         "rewbuffer": rewbuffer,
                         "lenbuffer": lenbuffer,
+                        "ep_stats": ep_stats,
                     }
                 )
 
@@ -163,14 +174,44 @@ class AttentionDistillationRunner:
                     int(self.num_steps_per_env * self.env.num_envs / max(collection_time + learn_time, 1.0e-9)),
                     iteration,
                 )
+                for key, value in ep_stats.items():
+                    self.writer.add_scalar(key, value, iteration)
                 if iteration % self.save_interval == 0:
                     self.save(os.path.join(self.log_dir, f"model_{iteration}.pt"))
+
+            ep_infos.clear()
 
             if iteration == start_iter and self.log_dir is not None:
                 store_code_state(self.log_dir, self.git_status_repos)
 
         if self.log_dir is not None:
             self.save(os.path.join(self.log_dir, f"model_{self.current_learning_iteration}.pt"))
+
+    def _reduce_episode_infos(self, ep_infos: list[dict]) -> dict[str, float]:
+        """Average the per-step env log entries collected during one iteration.
+
+        The managers publish `Episode_Reward/*`, `Curriculum/*`,
+        `Episode_Termination/*` and `Metrics/*` tensors through
+        `extras["log"]`; this reduces them to one scalar per key.
+        """
+        if not ep_infos:
+            return {}
+        stats: dict[str, float] = {}
+        for key in ep_infos[0]:
+            values = []
+            for ep_info in ep_infos:
+                if key not in ep_info:
+                    continue
+                value = ep_info[key]
+                if not isinstance(value, torch.Tensor):
+                    value = torch.tensor([float(value)], device=self.device)
+                if value.ndim == 0:
+                    value = value.unsqueeze(0)
+                values.append(value.reshape(-1).to(self.device).float())
+            if not values:
+                continue
+            stats[key] = torch.mean(torch.cat(values)).item()
+        return stats
 
     def log(self, locs: dict, width: int = 80, pad: int = 35) -> None:
         """Print one training iteration in the standard rsl_rl block layout."""
@@ -192,6 +233,11 @@ class AttentionDistillationRunner:
         if locs["rewbuffer"]:
             log_string += f"{'Mean reward:':>{pad}} {statistics.mean(locs['rewbuffer']):.2f}\n"
             log_string += f"{'Mean episode length:':>{pad}} {statistics.mean(locs['lenbuffer']):.2f}\n"
+        ep_stats = locs.get("ep_stats") or {}
+        if ep_stats:
+            log_string += f"{'-' * width}\n"
+            for key, value in ep_stats.items():
+                log_string += f"{f'{key}:':>{pad}} {value:.4f}\n"
 
         log_string += f"{'-' * width}\n"
         log_string += f"{'Total timesteps:':>{pad}} {self.tot_timesteps}\n"
