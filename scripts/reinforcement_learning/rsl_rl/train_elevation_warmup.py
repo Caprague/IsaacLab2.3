@@ -33,9 +33,12 @@ FREEZE_CHECKPOINT = (
 )
 
 parser = argparse.ArgumentParser(description="Warm up the geometric elevation pipeline.")
+parser.add_argument("--task", type=str, default=TASK, help="Name of the task.")
+parser.add_argument("--agent", type=str, default="rsl_rl_distillation_cfg_entry_point", help="Agent config entry point.")
 parser.add_argument("--num_envs", type=int, default=256, help="Number of environments.")
 parser.add_argument("--max_steps", type=int, default=20000, help="Total supervised steps.")
 parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate.")
+parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment.")
 parser.add_argument("--freeze_checkpoint", type=str, default=FREEZE_CHECKPOINT, help="Frozen GRU policy checkpoint.")
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
@@ -96,9 +99,11 @@ def _rot_x(a):
     )
 
 
-@hydra_task_config(TASK, "rsl_rl_distillation_cfg_entry_point")
+@hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     env_cfg.scene.num_envs = args_cli.num_envs
+    if args_cli.seed is not None:
+        env_cfg.seed = args_cli.seed
     env = gym.make(TASK, cfg=env_cfg)
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
     device = env.unwrapped.device
