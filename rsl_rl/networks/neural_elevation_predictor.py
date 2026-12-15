@@ -37,12 +37,18 @@ class NeuralElevationPredictor(nn.Module):
         enc_channels: tuple[int, int, int] = (16, 32, 64),
         activation: str = "elu",
         hole_value: float = -3.0,
+        log_var_min: float = -10.0,
+        log_var_max: float = 4.0,
     ) -> None:
         super().__init__()
         if len(enc_channels) != 3:
             raise ValueError("enc_channels must contain exactly three channel counts")
         self.grid_size = int(grid_size)
         self.hole_value = float(hole_value)
+        # Bounded log-variance prevents the NLL from collapsing to -inf (which
+        # drives exp(log_var) to underflow and produces NaN during backward).
+        self.log_var_min = float(log_var_min)
+        self.log_var_max = float(log_var_max)
         self.pad_size = (4 - self.grid_size % 4) % 4
         act = resolve_nn_activation(activation)
 
@@ -94,7 +100,7 @@ class NeuralElevationPredictor(nn.Module):
         d2 = d2[:, :, :h, :w]
 
         raw = self.raw_head(d2).squeeze(1)
-        log_var = self.logvar_head(d2).squeeze(1)
+        log_var = self.logvar_head(d2).squeeze(1).clamp(self.log_var_min, self.log_var_max)
         gate = torch.sigmoid(self.gate_head(d2).squeeze(1))
 
         final = gate * raw + (1.0 - gate) * x[:, 0]

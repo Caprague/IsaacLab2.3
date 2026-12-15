@@ -101,18 +101,38 @@ class ElevationWarmup:
         pose_loss = nn.functional.mse_loss(angle, angle_gt) + nn.functional.mse_loss(d_pred, d_gt)
         disp_loss = nn.functional.mse_loss(delta_pred, delta_gt)
 
-        # Beta-NLL elevation loss on observed cells.
+        with torch.no_grad():
+            elev_mae = (elevation - elevation_gt).abs()[elevation_mask].mean().item() if elevation_mask.any() else 0.0
+            elev_mse_value = ((elevation - elevation_gt) ** 2)[elevation_mask].mean().item() if elevation_mask.any() else 0.0
+
+        # Beta-NLL elevation loss on observed cells. ``log_var`` is already
+        # bounded by the predictor, so ``var`` stays in a safe range and the NLL
+        # cannot collapse to -inf.
         var = torch.exp(log_var)
         beta = self.beta_nll
         mse = (elevation - elevation_gt) ** 2
-        nll = mse / var.clamp_min(1e-3) + log_var
-        weighted_nll = nll * var.detach().clamp_min(1e-3) ** beta
+        nll = mse / var + log_var
+        weighted_nll = nll * var.detach() ** beta
         if elevation_mask.any():
             elev_loss = weighted_nll[elevation_mask].mean()
         else:
             elev_loss = torch.zeros((), device=self.device)
 
         loss = pose_loss + disp_loss + elev_loss
+
+        # Safety net: if any loss term is non-finite, skip the step so a bad
+        # gradient never reaches the shared clip_grad_norm_/optimizer and
+        # corrupts all three networks.
+        if not torch.isfinite(loss):
+            self.optimizer.zero_grad()
+            return {
+                "pose_loss": 0.0,
+                "displacement_loss": 0.0,
+                "elevation_loss": 0.0,
+                "elevation_mse": elev_mse_value,
+                "elevation_mae": elev_mae,
+                "skipped": 1.0,
+            }
 
         self.optimizer.zero_grad()
         loss.backward()
@@ -124,12 +144,11 @@ class ElevationWarmup:
         )
         self.optimizer.step()
 
-        with torch.no_grad():
-            elev_mae = (elevation - elevation_gt).abs()[elevation_mask].mean().item() if elevation_mask.any() else 0.0
-
         return {
             "pose_loss": pose_loss.item(),
             "displacement_loss": disp_loss.item(),
             "elevation_loss": elev_loss.item(),
+            "elevation_mse": elev_mse_value,
             "elevation_mae": elev_mae,
+            "skipped": 0.0,
         }
