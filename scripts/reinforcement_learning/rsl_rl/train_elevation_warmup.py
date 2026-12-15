@@ -17,6 +17,7 @@ import sys
 from datetime import datetime
 
 import torch
+from torch.utils.tensorboard import SummaryWriter
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 if PROJECT_ROOT not in sys.path:
@@ -139,15 +140,21 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
 
     lidar_offset = ray_projection.t_offset  # [3], lidar->base in the base frame
 
-    log_dir = os.path.join("logs", "rsl_rl", "Go2-ElevationWarmup", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+    log_dir = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    if args_cli.run_name:
+        log_dir += f"_{args_cli.run_name}"
+    log_dir = os.path.join("logs", "rsl_rl", "Go2-ElevationWarmup", log_dir)
     os.makedirs(log_dir, exist_ok=True)
+
+    writer = SummaryWriter(log_dir=log_dir)
+    writer.add_text("config/args", str(vars(args_cli)))
 
     prev_base_pos = None
     prev_yaw = None
     global_step = 0
     loss_log: dict[str, list[float]] = {}
 
-    print("[INFO] Starting elevation warm-up rollouts.")
+    print(f"[INFO] Starting elevation warm-up rollouts (num_envs={args_cli.num_envs}, max_steps={args_cli.max_steps}).", flush=True)
     while global_step < args_cli.max_steps:
         with torch.no_grad():
             actions = frozen_policy(obs)
@@ -199,11 +206,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         )
         for key, value in stats.items():
             loss_log.setdefault(key, []).append(value)
+            writer.add_scalar(f"train/{key}", value, global_step)
 
         global_step += 1
-        if global_step % 100 == 0:
+        if global_step % 100 == 0 or global_step == 1:
             means = {k: sum(v[-100:]) / len(v[-100:]) for k, v in loss_log.items()}
-            print(f"[step {global_step}] " + "  ".join(f"{k}={v:.5f}" for k, v in means.items()))
+            print(f"[step {global_step}] " + "  ".join(f"{k}={v:.5f}" for k, v in means.items()), flush=True)
             torch.save(
                 {
                     "pose_estimator": pose_estimator.state_dict(),
@@ -214,6 +222,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
                 os.path.join(log_dir, f"warmup_{global_step}.pt"),
             )
 
+    writer.close()
     env.close()
 
 
