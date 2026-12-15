@@ -1,0 +1,217 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers.
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Warm-up the v0.2.1 geometric elevation front-end.
+
+Freezes the GRU locomotion policy from ``Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU``
+and trains PoseEstimator / DisplacementEstimator / NeuralElevationPredictor
+against simulator ground truth.
+"""
+
+import argparse
+import math
+import os
+import sys
+from datetime import datetime
+
+import torch
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from isaaclab.app import AppLauncher  # noqa: E402
+
+import cli_args  # isort: skip
+
+TASK = "Go2-Loco-Elevation-Warmup"
+FREEZE_CHECKPOINT = (
+    "logs/rsl_rl/Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU/"
+    "2026-12-08_00-37-36_4090_24g_no_video_1024_stage3/model_8000.pt"
+)
+
+parser = argparse.ArgumentParser(description="Warm up the geometric elevation pipeline.")
+parser.add_argument("--num_envs", type=int, default=256, help="Number of environments.")
+parser.add_argument("--max_steps", type=int, default=20000, help="Total supervised steps.")
+parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate.")
+parser.add_argument("--freeze_checkpoint", type=str, default=FREEZE_CHECKPOINT, help="Frozen GRU policy checkpoint.")
+cli_args.add_rsl_rl_args(parser)
+AppLauncher.add_app_launcher_args(parser)
+args_cli, hydra_args = parser.parse_known_args()
+
+sys.argv = [sys.argv[0]] + hydra_args
+
+app_launcher = AppLauncher(args_cli)
+simulation_app = app_launcher.app
+
+sys.path.insert(0, PROJECT_ROOT)
+for _name in [name for name in list(sys.modules) if name == "rsl_rl" or name.startswith("rsl_rl.")]:
+    sys.modules.pop(_name, None)
+
+import gymnasium as gym  # noqa: E402
+
+from rsl_rl.algorithms import ElevationWarmup  # noqa: E402
+from rsl_rl.networks import (  # noqa: E402
+    DisplacementEstimator,
+    NeuralElevationPredictor,
+    PoseEstimator,
+    RayProjection,
+)
+from rsl_rl.runners import DistillationRunner  # noqa: E402
+
+from isaaclab.envs import ManagerBasedRLEnvCfg  # noqa: E402
+from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper  # noqa: E402
+from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
+
+import isaaclab_tasks  # noqa: F401
+
+
+def _quat_to_rpy(q_wxyz: torch.Tensor):
+    """Quaternion (w,x,y,z) -> (roll, pitch, yaw)."""
+    w, x, y, z = q_wxyz[..., 0], q_wxyz[..., 1], q_wxyz[..., 2], q_wxyz[..., 3]
+    r = torch.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    sinp = (2 * (w * y - z * x)).clamp(-1.0, 1.0)
+    p = torch.asin(sinp)
+    yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return r, p, yaw
+
+
+def _rot_y(a):
+    c, s = torch.cos(a), torch.sin(a)
+    z = torch.zeros_like(c)
+    o = torch.ones_like(c)
+    return torch.stack(
+        [torch.stack([c, z, s], -1), torch.stack([z, o, z], -1), torch.stack([-s, z, c], -1)], -2
+    )
+
+
+def _rot_x(a):
+    c, s = torch.cos(a), torch.sin(a)
+    z = torch.zeros_like(c)
+    o = torch.ones_like(c)
+    return torch.stack(
+        [torch.stack([o, z, z], -1), torch.stack([z, c, -s], -1), torch.stack([z, s, c], -1)], -2
+    )
+
+
+@hydra_task_config(TASK, "rsl_rl_distillation_cfg_entry_point")
+def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
+    env_cfg.scene.num_envs = args_cli.num_envs
+    env = gym.make(TASK, cfg=env_cfg)
+    env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+    device = env.unwrapped.device
+
+    # Load and freeze the GRU locomotion policy.
+    runner = DistillationRunner(env, agent_cfg.to_dict(), log_dir=None, device=device)
+    runner.load(args_cli.freeze_checkpoint, load_optimizer=False)
+    # get_inference_policy returns the bound ``act_inference`` method; fetch the
+    # underlying module to freeze its parameters.
+    frozen_module = runner.alg.policy
+    frozen_policy = frozen_module.act_inference
+    for param in frozen_module.parameters():
+        param.requires_grad = False
+    frozen_module.eval()
+
+    obs = env.get_observations()
+
+    # Instantiate the three learnable front-end networks. The per-frame
+    # proprioceptive dimension is inferred from the actual observation.
+    proprio_dim = obs["proprioception_noised"].shape[-1]
+    pose_estimator = PoseEstimator(history_length=obs["proprioception_noised"].shape[1], proprio_dim=proprio_dim)
+    displacement_estimator = DisplacementEstimator(proprio_dim=proprio_dim)
+    elevation_predictor = NeuralElevationPredictor(grid_size=30)
+    ray_projection = RayProjection(grid_size=30, resolution=0.1)
+    trainer = ElevationWarmup(
+        pose_estimator,
+        displacement_estimator,
+        elevation_predictor,
+        ray_projection,
+        learning_rate=args_cli.lr,
+        device=device,
+    )
+
+    lidar_offset = ray_projection.t_offset  # [3], lidar->base in the base frame
+
+    log_dir = os.path.join("logs", "rsl_rl", "Go2-ElevationWarmup", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
+    os.makedirs(log_dir, exist_ok=True)
+
+    prev_base_pos = None
+    prev_yaw = None
+    global_step = 0
+    loss_log: dict[str, list[float]] = {}
+
+    print("[INFO] Starting elevation warm-up rollouts.")
+    while global_step < args_cli.max_steps:
+        with torch.no_grad():
+            actions = frozen_policy(obs)
+        obs, _, dones, _ = env.step(actions)
+
+        # ---- extract simulator ground truth ----
+        scene = env.unwrapped.scene
+        base_pos = scene["robot"].data.root_pos_w
+        base_quat = scene["robot"].data.root_quat_w
+        roll, pitch, yaw = _quat_to_rpy(base_quat)
+
+        # Pose GT: world-frame pitch/roll plus lidar->base in the horizontal frame.
+        d_gt = torch.bmm(_rot_y(-pitch), _rot_x(-roll)) @ lidar_offset.unsqueeze(0).expand(base_pos.shape[0], -1).unsqueeze(-1)
+        d_gt = d_gt.squeeze(-1)
+        angle_gt = torch.stack([pitch, roll], dim=-1)
+
+        # Displacement GT: consecutive world-frame base deltas.
+        if prev_base_pos is None:
+            delta_gt = torch.zeros(base_pos.shape[0], 4, device=device)
+        else:
+            dpos = base_pos - prev_base_pos
+            dyaw = yaw - prev_yaw
+            delta_gt = torch.cat([dpos, dyaw.unsqueeze(-1)], dim=-1)
+        prev_base_pos = base_pos.clone()
+        prev_yaw = yaw.clone()
+
+        # Elevation GT from the privileged height scanner (raw metres).
+        hs = scene.sensors["height_scanner"]
+        heights_m = hs.data.pos_w[:, 2].unsqueeze(1) - hs.data.ray_hits_w[..., 2]  # [B, 187]
+        b = heights_m.shape[0]
+        gt = torch.full((b, 30, 30), -3.0, device=device)
+        mask = torch.zeros((b, 30, 30), dtype=torch.bool, device=device)
+        window = heights_m.reshape(b, 11, 17)
+        finite = torch.isfinite(window)
+        gt[:, 10:21, 7:24] = window
+        mask[:, 10:21, 7:24] = finite
+
+        # ---- supervised update ----
+        proprio = obs["proprioception_noised"]  # [B, 6, 45]
+        depth_flat = obs["mid360_depth"]  # [B, 5761]
+        depth_ranges, prev_proprio = None, None
+        depth_ranges = depth_flat[:, : ray_projection.dir_base.shape[0]]
+        prev_proprio = proprio[:, -2, :]
+
+        stats = trainer.update(
+            proprio, depth_ranges, prev_proprio,
+            angle_gt, d_gt, delta_gt, gt, mask,
+            hole_value=ray_projection.hole_value,
+        )
+        for key, value in stats.items():
+            loss_log.setdefault(key, []).append(value)
+
+        global_step += 1
+        if global_step % 100 == 0:
+            means = {k: sum(v[-100:]) / len(v[-100:]) for k, v in loss_log.items()}
+            print(f"[step {global_step}] " + "  ".join(f"{k}={v:.5f}" for k, v in means.items()))
+            torch.save(
+                {
+                    "pose_estimator": pose_estimator.state_dict(),
+                    "displacement_estimator": displacement_estimator.state_dict(),
+                    "elevation_predictor": elevation_predictor.state_dict(),
+                    "ray_projection": ray_projection.state_dict(),
+                },
+                os.path.join(log_dir, f"warmup_{global_step}.pt"),
+            )
+
+    env.close()
+
+
+if __name__ == "__main__":
+    main()
+    simulation_app.close()

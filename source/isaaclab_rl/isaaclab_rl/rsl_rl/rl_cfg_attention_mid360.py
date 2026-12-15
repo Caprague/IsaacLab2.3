@@ -35,10 +35,6 @@ class RslRlPpoActorCriticAttentionAME2Cfg:
     map_embedding_dim: int = 64
     mha_embed_dim: int = 64
     slot_num_heads: int = 8
-    slot_num_slots: int = 16
-    slot_top_k: int = 8
-    slot_routed_slots: int = 1
-    slot_layers: int = 1
     slot_dropout: float = 0.05
     terrain_positional_dim: int = 16
     terrain_cnn_channels: tuple[int, ...] = (8, 48)
@@ -77,17 +73,14 @@ class RslRlAttentionDistillationPolicyCfg:
     slot_routed_slots: int = 1
     slot_layers: int = 1
     slot_dropout: float = 0.05
-    history_length: int = 20
+    history_length: int = 10
     command_dim: int = 3
     action_dim: int = 12
-    lsio_conv_channels: int = 16
-    lsio_kernel_size: int = 5
-    lsio_long_dim: int = 64
-    lsio_short_dim: int = 60
-    terrain_predictor_hidden_dim: int = 128
     depth_height: int = 32
     depth_width: int = 180
     depth_channels: int = 1
+    grid_size: int = 30
+    grid_resolution: float = 0.1
     actor_hidden_dims: list[int] = MISSING
     critic_hidden_dims: list[int] = MISSING
     teacher_hidden_dims: list[int] = MISSING
@@ -117,7 +110,7 @@ class RslRlAttentionDistillationAlgorithmCfg:
     embed_distill_weight: float = 1.0
     loss_type: str = "mse"
     optimizer: str = "adam"
-    terrain_token_weight: float = 1.0
+    elevation_mse_weight: float = 0.05
 
 
 @configclass

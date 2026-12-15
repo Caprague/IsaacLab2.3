@@ -18,7 +18,7 @@ class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlAttentionDistillationRunnerC
     max_iterations = 8001
     save_interval = 250
     experiment_name = "Go2-Loco-Attention-Walk-Mid360Depth-10Hz"
-    teacher_experiment_name = "Go2-Loco-Attention-Walk-Mid360Depth-10Hz"
+    teacher_experiment_name = "Go2-Loco-Attention-Walk"
     required_teacher_stage = "stage3"
 
     obs_groups = {
@@ -39,22 +39,15 @@ class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlAttentionDistillationRunnerC
         map_embedding_dim=64,
         mha_embed_dim=64,
         slot_num_heads=8,
-        slot_num_slots=8,
-        slot_top_k=8,
-        slot_routed_slots=1,
-        slot_layers=1,
         slot_dropout=0.05,
         history_length=10,
         command_dim=3,
         action_dim=12,
-        lsio_conv_channels=16,
-        lsio_kernel_size=5,
-        lsio_long_dim=64,
-        lsio_short_dim=60,
-        terrain_predictor_hidden_dim=128,
         depth_height=32,
         depth_width=180,
         depth_channels=1,
+        grid_size=30,
+        grid_resolution=0.1,
         actor_hidden_dims=[512, 256, 128],
         critic_hidden_dims=[512, 256, 128],
         teacher_hidden_dims=[512, 256, 128],
@@ -76,7 +69,7 @@ class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlAttentionDistillationRunnerC
         action_distill_weight=1.0,
         state_align_weight=0.5,
         embed_distill_weight=1.0,
-        terrain_token_weight=1.0,
+        elevation_mse_weight=0.05,
         loss_type="mse",
         optimizer="adam",
     )

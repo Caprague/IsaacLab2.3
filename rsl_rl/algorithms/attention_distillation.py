@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""PPO distillation with action, state, map and terrain-token alignment."""
+"""PPO distillation with action/state/map alignment and elevation completion."""
 
 from __future__ import annotations
 
@@ -13,6 +13,12 @@ from tensordict import TensorDict
 
 from rsl_rl.storage import RolloutStorage
 from rsl_rl.utils import resolve_optimizer
+
+# Teacher height-scan normalization (matches the mapScansCritic observation).
+_HEIGHT_SCAN_SCALE = 2.0
+# 30x30 robot-centric grid: the 17x11 teacher window covers rows 10:21, cols 7:24.
+_GRID_SIZE = 30
+_CROP_Y0, _CROP_Y1, _CROP_X0, _CROP_X1 = 10, 21, 7, 24
 
 
 class AttentionDistillation:
@@ -38,7 +44,8 @@ class AttentionDistillation:
         embed_distill_weight: float = 1.0,
         loss_type: str = "mse",
         optimizer: str = "adam",
-        terrain_token_weight: float = 1.0,
+        elevation_mse_weight: float = 0.05,
+        critic_scan_group: str = "mapScansCritic",
         device: str = "cpu",
         **kwargs,
     ) -> None:
@@ -62,7 +69,8 @@ class AttentionDistillation:
         self.action_distill_weight = action_distill_weight
         self.state_align_weight = state_align_weight
         self.embed_distill_weight = embed_distill_weight
-        self.terrain_token_weight = terrain_token_weight
+        self.elevation_mse_weight = elevation_mse_weight
+        self.critic_scan_group = critic_scan_group
 
         loss_fns = {"mse": nn.functional.mse_loss, "huber": nn.functional.huber_loss}
         if loss_type not in loss_fns:
@@ -72,9 +80,41 @@ class AttentionDistillation:
         student_parameters = [
             parameter
             for name, parameter in policy.named_parameters()
-            if name.startswith("student_") or name == "std" or name == "log_std"
+            if name.startswith("student_")
+            or name.startswith("pose_estimator")
+            or name.startswith("ray_projection")
+            or name.startswith("elevation_predictor")
+            or name.startswith("displacement_estimator")
+            or name.startswith("ame2_encoder")
+            or name.startswith("prop_emb")
+            or name == "std"
+            or name == "log_std"
         ]
         self.optimizer = resolve_optimizer(optimizer)(student_parameters, lr=learning_rate)
+
+    def _elevation_gt(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build the 30x30 elevation GT and validity mask from the critic scan.
+
+        The critic height scan is a 17x11 grid flattened to 187 values with the
+        order y-outer/x-inner. It is denormalized back to metres and placed into
+        the rows 10:21 / cols 7:24 of a 30x30 grid.
+        """
+        scan = obs[self.critic_scan_group]  # [B, 187]
+        b = scan.shape[0]
+        scan_m = scan / _HEIGHT_SCAN_SCALE
+        finite = torch.isfinite(scan_m) & (scan_m > -1.4)  # -1.5 clip leaves -1.5 for misses
+        gt = torch.full(
+            (b, _GRID_SIZE, _GRID_SIZE),
+            -3.0,
+            device=scan.device,
+            dtype=scan.dtype,
+        )
+        mask = torch.zeros((b, _GRID_SIZE, _GRID_SIZE), dtype=torch.bool, device=scan.device)
+        window = scan_m.reshape(b, 11, 17)
+        wmask = finite.reshape(b, 11, 17)
+        gt[:, _CROP_Y0:_CROP_Y1, _CROP_X0:_CROP_X1] = window
+        mask[:, _CROP_Y0:_CROP_Y1, _CROP_X0:_CROP_X1] = wmask
+        return gt, mask
 
     def init_storage(
         self,
@@ -139,11 +179,11 @@ class AttentionDistillation:
             "action_distillation": 0.0,
             "state_alignment": 0.0,
             "embedding_alignment": 0.0,
-            "terrain_token_alignment": 0.0,
+            "elevation_completion": 0.0,
         }
-        generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         updates = 0
 
+        generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         for (
             obs_batch,
             actions_batch,
@@ -198,25 +238,22 @@ class AttentionDistillation:
             else:
                 value_loss = (returns_batch - value_batch).pow(2).mean()
 
-            teacher_actions = self.policy.evaluate_teacher(obs_batch).detach()
+            teacher_actions, teacher_embedding, teacher_state_embedding = self.policy.get_teacher_outputs(obs_batch)
             action_distill_loss = self.loss_fn(mu_batch, teacher_actions)
             student_embedding = self.policy.get_student_map_embedding(obs_batch)
-            teacher_embedding = self.policy.get_teacher_map_embedding(obs_batch).detach()
             embedding_loss = self.loss_fn(student_embedding, teacher_embedding)
             student_state_embedding = self.policy.get_student_state_embedding(obs_batch)
-            teacher_state_embedding = self.policy.get_teacher_state_embedding(obs_batch).detach()
             state_align_loss = self.loss_fn(student_state_embedding, teacher_state_embedding)
 
-            student_tokens = self.policy.get_student_terrain_tokens(obs_batch)
-            teacher_tokens = self.policy.get_teacher_terrain_tokens(obs_batch).detach()
-            cosine = torch.nn.functional.cosine_similarity(student_tokens, teacher_tokens, dim=-1)
-            token_mask = self.policy.terrain_token_mask
-            if token_mask is None:
-                token_mask = torch.ones_like(cosine, dtype=torch.bool)
-            if token_mask.any():
-                terrain_token_loss = (1.0 - cosine[token_mask]).mean()
+            # Masked elevation completion on the observed teacher cells only.
+            student_elevation = self.policy.get_student_elevation(obs_batch)  # [B, 30, 30]
+            elevation_gt, elevation_mask = self._elevation_gt(obs_batch)
+            if elevation_mask.any():
+                elevation_loss = self.loss_fn(
+                    student_elevation[elevation_mask], elevation_gt[elevation_mask]
+                )
             else:
-                terrain_token_loss = torch.zeros((), device=self.device)
+                elevation_loss = torch.zeros((), device=self.device)
 
             loss = (
                 surrogate_loss
@@ -225,7 +262,7 @@ class AttentionDistillation:
                 + self.action_distill_weight * action_distill_loss
                 + self.state_align_weight * state_align_loss
                 + self.embed_distill_weight * embedding_loss
-                + self.terrain_token_weight * terrain_token_loss
+                + self.elevation_mse_weight * elevation_loss
             )
 
             self.optimizer.zero_grad()
@@ -239,7 +276,7 @@ class AttentionDistillation:
             means["action_distillation"] += action_distill_loss.item()
             means["state_alignment"] += state_align_loss.item()
             means["embedding_alignment"] += embedding_loss.item()
-            means["terrain_token_alignment"] += terrain_token_loss.item()
+            means["elevation_completion"] += elevation_loss.item()
             updates += 1
 
         for key in means:
@@ -253,4 +290,3 @@ class AttentionDistillation:
 
     def reduce_parameters(self) -> None:
         return None
-

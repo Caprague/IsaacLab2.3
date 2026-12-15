@@ -3,7 +3,14 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Direct depth-token Attention student with frozen-teacher JEPA alignment."""
+"""AME-2 geometric-pipeline student for the Attention Mid360 depth task.
+
+The deployable policy consumes only the noisy proprioceptive history and the
+Mid360 depth image. It reconstructs a gravity-aligned elevation grid through a
+learned pose estimator + deterministic ray projection + U-Net completion, encodes
+the cropped 17x11 window with a CNN-on-grid attention encoder, and feeds the map
+embedding together with the raw proprioceptive history into the actor MLP.
+"""
 
 from __future__ import annotations
 
@@ -14,23 +21,17 @@ from torch.distributions import Normal
 
 from rsl_rl.modules.actor_critic_attention import ActorCriticAttention
 from rsl_rl.networks import (
-    DepthTokenEncoder,
-    LSIOEncoder,
+    AME2EncoderGrid,
+    DisplacementEstimator,
     MLP,
-    SlotMiTAEncoder,
-    TerrainTokenPredictor,
+    NeuralElevationPredictor,
+    PoseEstimator,
+    RayProjection,
 )
 
 
 class StudentAttentionAME2(nn.Module):
-    """Attention student whose deployable path consumes only proprioception and depth.
-
-    The validated GRU pipeline's one-channel Mid360 range image and cyclic CNN
-    backbone are retained. Instead of reconstructing a dense elevation grid,
-    the depth encoder produces task-relevant terrain tokens. A lightweight
-    state-conditioned predictor refreshes those tokens at the 50 Hz control rate
-    and predicts the frozen teacher's terrain-token representation.
-    """
+    """Geometric-pipeline attention student with a frozen teacher."""
 
     is_recurrent: bool = False
 
@@ -50,25 +51,18 @@ class StudentAttentionAME2(nn.Module):
         map_embedding_dim: int = 64,
         mha_embed_dim: int = 64,
         slot_num_heads: int = 8,
-        slot_num_slots: int = 8,
-        slot_top_k: int = 8,
-        slot_routed_slots: int = 1,
-        slot_layers: int = 1,
         slot_dropout: float = 0.05,
-        history_length: int = 10,
+        history_length: int = 6,
         command_dim: int = 3,
         action_dim: int = 12,
-        lsio_conv_channels: int = 16,
-        lsio_kernel_size: int = 5,
-        lsio_long_dim: int = 64,
-        lsio_short_dim: int = 60,
-        terrain_predictor_hidden_dim: int = 128,
         depth_height: int = 32,
         depth_width: int = 180,
         depth_channels: int = 1,
         actor_hidden_dims: list[int] | None = None,
         critic_hidden_dims: list[int] | None = None,
         teacher_hidden_dims: list[int] | None = None,
+        grid_size: int = 30,
+        grid_resolution: float = 0.1,
         activation: str = "elu",
         init_noise_std: float = 1.0,
         noise_std_type: str = "scalar",
@@ -88,9 +82,6 @@ class StudentAttentionAME2(nn.Module):
         teacher_hidden_dims = teacher_hidden_dims or [512, 256, 128]
         basic_obs_dims_list = basic_obs_dims_list or [3, 3, 3, 12, 12, 12]
 
-        if mha_embed_dim != 64:
-            raise ValueError(f"the depth CNN emits 64-dimensional tokens, got mha_embed_dim={mha_embed_dim}")
-
         self.obs_groups = obs_groups
         self.depth_obs_group = depth_obs_group
         self.teacher_scan_group = teacher_scan_group
@@ -99,72 +90,70 @@ class StudentAttentionAME2(nn.Module):
         self.scan_size_y = scan_size_y
         self.scan_channels = scan_channels
         self.history_length = history_length
-        self.command_dim = command_dim
         self.action_dim = action_dim
         self.depth_height = depth_height
         self.depth_width = depth_width
         self.depth_channels = depth_channels
         self.depth_flat_dim = depth_height * depth_width * depth_channels
+        self.grid_size = grid_size
 
         proprio = obs[proprio_obs_group]
         if proprio.ndim != 3 or proprio.shape[1] != history_length:
             raise ValueError(
-                "proprioception observation must be a [B, history_length, proprio_dim] tensor; "
+                "proprioception observation must be [B, history_length, D]; "
                 f"got {tuple(proprio.shape)} with history_length={history_length}"
             )
+        proprio_dim = proprio.shape[-1]
+        self.proprio_dim = proprio_dim
 
         depth_flat = obs[depth_obs_group]
         if depth_flat.ndim != 2 or depth_flat.shape[-1] < self.depth_flat_dim:
             raise ValueError(
-                f"depth observation must contain at least {self.depth_flat_dim} flattened range pixels; "
-                f"got {tuple(depth_flat.shape)}"
+                f"depth observation must contain at least {self.depth_flat_dim} pixels"
             )
         self.depth_aux_dim = depth_flat.shape[-1] - self.depth_flat_dim
-        if self.depth_aux_dim < 1:
-            raise ValueError("depth observation must append depth_image_age after the flattened range image")
+        assert self.depth_aux_dim >= 1, "depth observation must append depth_image_age"
 
-        self.student_state_encoder = LSIOEncoder(
-            history_length=history_length,
-            proprio_dim=proprio.shape[-1],
-            command_dim=command_dim,
-            output_dim=state_embedding_dim,
-            conv_channels=lsio_conv_channels,
-            kernel_size=lsio_kernel_size,
-            long_dim=lsio_long_dim,
-            short_dim=lsio_short_dim,
-            hidden_dims=(256, 128),
-            activation=activation,
+        # ------------------------------------------------------------------
+        # geometric elevation front-end
+        # ------------------------------------------------------------------
+        self.pose_estimator = PoseEstimator(
+            history_length=history_length, proprio_dim=proprio_dim, activation=activation
         )
-        self.student_depth_encoder = DepthTokenEncoder(
+        self.ray_projection = RayProjection(
+            grid_size=grid_size,
+            resolution=grid_resolution,
+            width=depth_width,
+            height=depth_height,
+        )
+        self.elevation_predictor = NeuralElevationPredictor(
+            in_channels=2, grid_size=grid_size, activation=activation
+        )
+        self.displacement_estimator = DisplacementEstimator(
+            proprio_dim=proprio_dim, activation=activation
+        )
+
+        # ------------------------------------------------------------------
+        # map encoder + actor
+        # ------------------------------------------------------------------
+        self.ame2_encoder = AME2EncoderGrid(
+            grid_channels=scan_channels,
             grid_h=scan_size_y,
             grid_w=scan_size_x,
-            token_dim=mha_embed_dim,
-            activation=activation,
-        )
-        self.student_terrain_predictor = TerrainTokenPredictor(
-            token_dim=mha_embed_dim,
-            state_dim=state_embedding_dim,
-            action_dim=action_dim,
-            age_dim=self.depth_aux_dim,
-            grid_h=scan_size_y,
-            grid_w=scan_size_x,
-            hidden_dim=terrain_predictor_hidden_dim,
-            activation=activation,
-        )
-        self.student_terrain_encoder = SlotMiTAEncoder(
             token_dim=mha_embed_dim,
             state_dim=state_embedding_dim,
             map_dim=map_embedding_dim,
             num_heads=slot_num_heads,
-            num_slots=slot_num_slots,
-            top_k=slot_top_k,
-            routed_slots=slot_routed_slots,
-            slot_layers=slot_layers,
             dropout=slot_dropout,
             activation=activation,
         )
+        # Map-encoder query embedding from the latest proprioception frame.
+        self.prop_emb = MLP(
+            input_dim=proprio_dim, output_dim=state_embedding_dim, hidden_dims=(128,), activation=activation
+        )
+
         self.student_actor = MLP(
-            input_dim=state_embedding_dim + map_embedding_dim,
+            input_dim=history_length * proprio_dim + map_embedding_dim,
             output_dim=num_actions,
             hidden_dims=actor_hidden_dims,
             activation=activation,
@@ -178,6 +167,9 @@ class StudentAttentionAME2(nn.Module):
             activation=activation,
         )
 
+        # ------------------------------------------------------------------
+        # frozen teacher
+        # ------------------------------------------------------------------
         self.teacher = ActorCriticAttention(
             obs,
             {
@@ -199,8 +191,8 @@ class StudentAttentionAME2(nn.Module):
             init_noise_std=init_noise_std,
         )
         self.teacher.eval()
-        for parameter in self.teacher.parameters():
-            parameter.requires_grad = False
+        for param in self.teacher.parameters():
+            param.requires_grad = False
         self.loaded_teacher = False
 
         self.noise_std_type = noise_std_type
@@ -212,63 +204,80 @@ class StudentAttentionAME2(nn.Module):
             raise ValueError(f"Unknown standard deviation type: {noise_std_type}")
 
         self.distribution: Normal | None = None
-        self._last_depth_tokens: torch.Tensor | None = None
-        self._last_terrain_tokens: torch.Tensor | None = None
-        self._last_token_mask: torch.Tensor | None = None
-        self._last_state_embedding: torch.Tensor | None = None
         self._last_map_embedding: torch.Tensor | None = None
-        self._last_attention: torch.Tensor | None = None
+        self._last_state_embedding: torch.Tensor | None = None
+        self._last_elevation: torch.Tensor | None = None
         Normal.set_default_validate_args(False)
 
-    def _depth_and_state_inputs(
+    # ------------------------------------------------------------------
+    # input extraction
+    # ------------------------------------------------------------------
+    def _extract_inputs(
         self, obs: TensorDict
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(depth, depth_age, proprio, prop_latest, prop_prev)``.
+
+        ``depth`` is ``[B, C, H, W]``, ``depth_age`` is ``[B, aux]``,
+        ``proprio`` is the full ``[B, T, D]`` history, ``prop_latest`` is
+        ``[B, D]`` and ``prop_prev`` the previous ``[B, D]`` frame.
+        """
         proprio = obs[self.proprio_obs_group]
         depth_flat = obs[self.depth_obs_group]
         depth = depth_flat[:, : self.depth_flat_dim].view(-1, self.depth_height, self.depth_width, self.depth_channels)
         depth = depth.permute(0, 3, 1, 2).contiguous()
-        depth_aux = depth_flat[:, self.depth_flat_dim : self.depth_flat_dim + self.depth_aux_dim]
-        previous_action = proprio[:, -1, -self.action_dim :]
-        return depth, depth_aux, previous_action, proprio
+        depth_age = depth_flat[:, self.depth_flat_dim : self.depth_flat_dim + self.depth_aux_dim]
+        prop_latest = proprio[:, -1, :]
+        prop_prev = proprio[:, max(0, proprio.shape[1] - 2), :]
+        return depth, depth_age, proprio, prop_latest, prop_prev
 
     def _student_encode(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        depth, depth_aux, previous_action, proprio = self._depth_and_state_inputs(obs)
-        state_embedding = self.student_state_encoder(proprio)
-        depth_tokens, token_mask = self.student_depth_encoder(depth)
-        terrain_tokens = self.student_terrain_predictor(
-            depth_tokens,
-            state_embedding,
-            previous_action,
-            depth_aux,
-        )
-        map_embedding, attention = self.student_terrain_encoder(
-            terrain_tokens,
-            state_embedding,
-            point_mask=token_mask,
-        )
+        """Run the geometric front-end and return ``(actor_input, map_emb, elevation)``."""
+        depth, depth_age, proprio, prop_latest, _ = self._extract_inputs(obs)
 
-        self._last_depth_tokens = depth_tokens
-        self._last_terrain_tokens = terrain_tokens
-        self._last_token_mask = token_mask
-        self._last_state_embedding = state_embedding
+        angle, d_lidar_base = self.pose_estimator(proprio)
+        pitch, roll = angle[:, 0], angle[:, 1]
+
+        depth_flat = depth.reshape(depth.shape[0], -1)
+        local_elev = self.ray_projection(depth_flat, pitch, roll, d_lidar_base)  # [B, H, W]
+
+        valid_mask = (local_elev > self.ray_projection.hole_value + 1e-6).float()
+        elev_in = torch.stack([local_elev.clamp(-3.0, 3.0), valid_mask], dim=1)
+        elevation, log_var = self.elevation_predictor(elev_in)  # [B, H, W] each
+
+        # Crop the teacher-consistent 17x11 window (rows 10:21, cols 7:24).
+        crop = elevation[:, 10:21, 7:24].unsqueeze(1)          # [B, 1, 11, 17]
+        unc = torch.exp(0.5 * log_var)[:, 10:21, 7:24].unsqueeze(1)
+        age = depth_age[:, :1].reshape(-1, 1, 1, 1).expand(-1, 1, 11, 17)
+
+        state_embedding = self.prop_emb(prop_latest)
+        grid = torch.cat([crop, unc, age], dim=1)               # [B, 3, 11, 17]
+        map_embedding, _ = self.ame2_encoder(grid, state_embedding)
+
+        proprio_feat = proprio.reshape(proprio.shape[0], -1)
+        actor_input = torch.cat([proprio_feat, map_embedding], dim=-1)
+
         self._last_map_embedding = map_embedding
-        self._last_attention = attention
-        return state_embedding, map_embedding, attention
+        self._last_state_embedding = state_embedding
+        self._last_elevation = elevation
+        return actor_input, map_embedding, elevation
 
     def _update_distribution(self, obs: TensorDict) -> None:
-        state_embedding, map_embedding, _ = self._student_encode(obs)
-        mean = self.student_actor(torch.cat((state_embedding, map_embedding), dim=-1))
+        actor_input, _, _ = self._student_encode(obs)
+        mean = self.student_actor(actor_input)
         std = self.std.expand_as(mean) if self.noise_std_type == "scalar" else self.log_std.exp().expand_as(mean)
         self.distribution = Normal(mean, std)
 
+    # ------------------------------------------------------------------
+    # policy interface
+    # ------------------------------------------------------------------
     def act(self, obs: TensorDict, **kwargs) -> torch.Tensor:
         self._update_distribution(obs)
         assert self.distribution is not None
         return self.distribution.sample()
 
     def act_inference(self, obs: TensorDict) -> torch.Tensor:
-        state_embedding, map_embedding, _ = self._student_encode(obs)
-        return self.student_actor(torch.cat((state_embedding, map_embedding), dim=-1))
+        actor_input, _, _ = self._student_encode(obs)
+        return self.student_actor(actor_input)
 
     def evaluate(self, obs: TensorDict, **kwargs) -> torch.Tensor:
         critic_obs = torch.cat([obs[group] for group in self.obs_groups["critic"]], dim=-1)
@@ -278,32 +287,50 @@ class StudentAttentionAME2(nn.Module):
         with torch.no_grad():
             return self.teacher.act_inference(obs)
 
-    def get_teacher_map_embedding(self, obs: TensorDict) -> torch.Tensor:
-        return self.teacher.get_map_embedding(obs)
+    def get_teacher_outputs(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run the frozen teacher once and return ``(action, map_emb, state_emb)``.
 
-    def get_teacher_state_embedding(self, obs: TensorDict) -> torch.Tensor:
-        return self.teacher.get_state_embedding(obs)
+        ``act_inference`` already populates the actor's cached embeddings, so a
+        single forward pass provides all three distillation targets and avoids
+        the three redundant teacher forwards of the legacy path.
+        """
+        with torch.no_grad():
+            action = self.teacher.act_inference(obs)
+            return action, self.teacher.actor.map_embedding, self.teacher.actor.state_embedding
 
-    def get_teacher_terrain_tokens(self, obs: TensorDict) -> torch.Tensor:
-        return self.teacher.get_terrain_tokens(obs)
-
+    # ------------------------------------------------------------------
+    # supervision accessors (used by the distillation algorithm)
+    # ------------------------------------------------------------------
     def get_student_map_embedding(self, obs: TensorDict) -> torch.Tensor:
         if self._last_map_embedding is None:
             _, map_embedding, _ = self._student_encode(obs)
             return map_embedding
         return self._last_map_embedding
 
+    def get_teacher_map_embedding(self, obs: TensorDict) -> torch.Tensor:
+        return self.teacher.get_map_embedding(obs)
+
     def get_student_state_embedding(self, obs: TensorDict) -> torch.Tensor:
         if self._last_state_embedding is None:
-            _, _, _, proprio = self._depth_and_state_inputs(obs)
-            return self.student_state_encoder(proprio)
+            _, _, _, prop_latest, _ = self._extract_inputs(obs)
+            return self.prop_emb(prop_latest)
         return self._last_state_embedding
 
-    def get_student_terrain_tokens(self, obs: TensorDict) -> torch.Tensor:
-        if self._last_terrain_tokens is None:
-            self._student_encode(obs)
-        return self._last_terrain_tokens
+    def get_teacher_state_embedding(self, obs: TensorDict) -> torch.Tensor:
+        return self.teacher.get_state_embedding(obs)
 
+    def get_student_elevation(self, obs: TensorDict) -> torch.Tensor:
+        if self._last_elevation is None:
+            self._student_encode(obs)
+        return self._last_elevation
+
+    def get_student_displacement(self, obs: TensorDict) -> torch.Tensor:
+        _, _, _, prop_latest, prop_prev = self._extract_inputs(obs)
+        return self.displacement_estimator(prop_latest, prop_prev)
+
+    # ------------------------------------------------------------------
+    # bookkeeping
+    # ------------------------------------------------------------------
     @property
     def action_mean(self) -> torch.Tensor:
         if self.distribution is None:
@@ -326,16 +353,6 @@ class StudentAttentionAME2(nn.Module):
         assert self.distribution is not None
         return self.distribution.log_prob(actions).sum(dim=-1)
 
-    @property
-    def mha_attention_weights(self) -> torch.Tensor:
-        if self._last_attention is None:
-            return torch.zeros(1, 1)
-        return self._last_attention
-
-    @property
-    def terrain_token_mask(self) -> torch.Tensor | None:
-        return self._last_token_mask
-
     def reset(self, dones: torch.Tensor | None = None) -> None:
         return None
 
@@ -355,36 +372,30 @@ class StudentAttentionAME2(nn.Module):
 
     def load_state_dict(self, state_dict, strict: bool = True):
         if any("student_" in key for key in state_dict):
-            student_keys = {
-                key[len("student_") :]: value for key, value in state_dict.items() if key.startswith("student_")
-            }
+            student_keys = {k[len("student_") :]: v for k, v in state_dict.items() if k.startswith("student_")}
             for name, module in (
-                ("state_encoder", self.student_state_encoder),
-                ("depth_encoder", self.student_depth_encoder),
-                ("terrain_predictor", self.student_terrain_predictor),
-                ("terrain_encoder", self.student_terrain_encoder),
+                ("pose_estimator", self.pose_estimator),
+                ("ray_projection", self.ray_projection),
+                ("elevation_predictor", self.elevation_predictor),
+                ("displacement_estimator", self.displacement_estimator),
+                ("ame2_encoder", self.ame2_encoder),
+                ("prop_emb", self.prop_emb),
                 ("actor", self.student_actor),
                 ("critic", self.student_critic),
             ):
-                sub_state = {
-                    key[len(name) + 1 :]: value for key, value in student_keys.items() if key.startswith(name + ".")
-                }
+                sub_state = {k[len(name) + 1 :]: v for k, v in student_keys.items() if k.startswith(name + ".")}
                 if sub_state:
                     module.load_state_dict(sub_state, strict=strict)
             if "std" in student_keys:
                 self.std.data.copy_(student_keys["std"])
-            teacher_keys = {
-                key[len("teacher.") :]: value for key, value in state_dict.items() if key.startswith("teacher.")
-            }
+            teacher_keys = {k[len("teacher.") :]: v for k, v in state_dict.items() if k.startswith("teacher.")}
             if teacher_keys:
                 self.teacher.load_state_dict(teacher_keys, strict=False)
             self.teacher.eval()
             self.loaded_teacher = True
             return True
 
-        teacher_keys = {
-            key[len("teacher.") :]: value for key, value in state_dict.items() if key.startswith("teacher.")
-        }
+        teacher_keys = {k[len("teacher.") :]: v for k, v in state_dict.items() if k.startswith("teacher.")}
         if teacher_keys:
             self.teacher.load_state_dict(teacher_keys, strict=False)
         else:

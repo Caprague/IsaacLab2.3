@@ -3,6 +3,14 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+# =============================================================================
+# DEPRECATED — 已弃用
+# This module is only retained so the frozen stage4 teacher checkpoint can load.
+# New code must NOT import or extend it. It will be removed once the teacher is
+# migrated to the AME-2 CNN-on-grid encoder.
+# =============================================================================
+
+
 """Slot-based Cross-MiTA terrain encoder.
 
 This module uses a Slot Encoder conditioned on the (state + command) embedding

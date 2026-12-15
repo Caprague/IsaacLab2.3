@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""TorchScript exporter for the direct depth-token Attention student."""
+"""TorchScript exporter for the geometric-pipeline Attention student."""
 
 from __future__ import annotations
 
@@ -18,36 +18,49 @@ class _TorchStudentAttentionMid360Exporter(torch.nn.Module):
 
     def __init__(self, policy: torch.nn.Module) -> None:
         super().__init__()
-        self.state_encoder = copy.deepcopy(policy.student_state_encoder)
-        self.depth_encoder = copy.deepcopy(policy.student_depth_encoder)
-        self.terrain_predictor = copy.deepcopy(policy.student_terrain_predictor)
-        self.terrain_encoder = copy.deepcopy(policy.student_terrain_encoder)
+        self.pose_estimator = copy.deepcopy(policy.pose_estimator)
+        self.ray_projection = copy.deepcopy(policy.ray_projection)
+        self.elevation_predictor = copy.deepcopy(policy.elevation_predictor)
+        self.ame2_encoder = copy.deepcopy(policy.ame2_encoder)
+        self.prop_emb = copy.deepcopy(policy.prop_emb)
         self.actor = copy.deepcopy(policy.student_actor)
+
         self.depth_height = policy.depth_height
         self.depth_width = policy.depth_width
         self.depth_channels = policy.depth_channels
         self.depth_flat_dim = policy.depth_flat_dim
         self.depth_aux_dim = policy.depth_aux_dim
-        self.action_dim = policy.action_dim
+        self.history_length = policy.history_length
+        self.proprio_dim = policy.proprio_dim
 
     def forward(self, proprio: torch.Tensor, depth_flat: torch.Tensor) -> torch.Tensor:
-        state_embedding = self.state_encoder(proprio)
         depth = depth_flat[:, : self.depth_flat_dim].view(
             -1, self.depth_height, self.depth_width, self.depth_channels
         )
         depth = depth.permute(0, 3, 1, 2).contiguous()
-        depth_aux = depth_flat[:, self.depth_flat_dim : self.depth_flat_dim + self.depth_aux_dim]
-        previous_action = proprio[:, -1, -self.action_dim :]
+        depth_ranges = depth.reshape(depth.shape[0], -1)
+        depth_age = depth_flat[:, self.depth_flat_dim : self.depth_flat_dim + self.depth_aux_dim]
 
-        depth_tokens, token_mask = self.depth_encoder(depth)
-        terrain_tokens = self.terrain_predictor(
-            depth_tokens,
-            state_embedding,
-            previous_action,
-            depth_aux,
-        )
-        map_embedding, _ = self.terrain_encoder(terrain_tokens, state_embedding, point_mask=token_mask)
-        return self.actor(torch.cat((state_embedding, map_embedding), dim=-1))
+        angle, d_lidar_base = self.pose_estimator(proprio)
+        pitch, roll = angle[:, 0], angle[:, 1]
+
+        local_elev = self.ray_projection(depth_ranges, pitch, roll, d_lidar_base)
+        valid_mask = (local_elev > self.ray_projection.hole_value + 1e-6).float()
+        elev_in = torch.stack([local_elev.clamp(-3.0, 3.0), valid_mask], dim=1)
+        elevation, log_var = self.elevation_predictor(elev_in)
+
+        crop = elevation[:, 10:21, 7:24].unsqueeze(1)
+        unc = torch.exp(0.5 * log_var)[:, 10:21, 7:24].unsqueeze(1)
+        age = depth_age[:, :1].reshape(-1, 1, 1, 1).expand(-1, 1, 11, 17)
+
+        prop_latest = proprio[:, -1, :]
+        state_embedding = self.prop_emb(prop_latest)
+        grid = torch.cat([crop, unc, age], dim=1)
+        map_embedding, _ = self.ame2_encoder(grid, state_embedding)
+
+        proprio_feat = proprio.reshape(proprio.shape[0], -1)
+        actor_input = torch.cat([proprio_feat, map_embedding], dim=-1)
+        return self.actor(actor_input)
 
 
 def export_policy_as_attention_mid360(

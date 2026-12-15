@@ -12,6 +12,7 @@ from .ppo import PPO
 
 from .ppo_attention import PPOAttention
 from .attention_distillation import AttentionDistillation
+from .elevation_warmup import ElevationWarmup
 
 __all__ = [
     "PPO",
@@ -20,4 +21,5 @@ __all__ = [
     "DistillationDaggerAlign",
     "PPOAttention",
     "AttentionDistillation",
+    "ElevationWarmup",
 ]
