@@ -217,8 +217,10 @@ TERM=xterm ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train_attentio
    `SlotMiTAEncoder` 不变。
 4. Stage4 蒸馏加入两段课程：前期用教师网格 + 补全监督损失，后期切换为预测网格。
 5. 自遮挡 mask 头仅在 Play 时可视化。
-6. `head_mid360_scanner` 增加机器人腿连杆 mesh 并开启 `update_mesh_ids=True`，
-   使深度图包含身体自遮挡点并对齐真实部署环境。
+6. `head_mid360_scanner` 增加机器人腿连杆 mesh；当时开启 `update_mesh_ids=True`
+   以生成逐射线 mesh id（body-label 用），使深度图包含身体自遮挡点并对齐真实部署环境。
+   > 注：v0.2.0（2026-12-14）移除 body-label 观测后已改为 `update_mesh_ids=False`；
+   > 腿连杆仍在 `mesh_prim_paths` 中，深度图的自遮挡点保留，只是不再返回逐射线 mesh id。
 
 ### 文件清单
 - 新增 `rsl_rl/networks/mid360_elevation_completion.py`

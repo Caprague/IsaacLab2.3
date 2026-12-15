@@ -1,6 +1,6 @@
 # 总结：Go2-Attention-Mid360Depth-10Hz 训练管线现状
 
-> **日期**: 2026-12-13；**v0.2.0 更新**: 2026-12-14
+> **日期**: 2026-12-13；**v0.2.0 更新**: 2026-12-14；**文档修订**: 2026-12-15
 > **范围**: `Go2-Loco-Attention-Walk-Mid360Depth-10Hz` 独立管线的配置、网络架构与训练流程
 > **状态**: v0.2.0 Stage4 已改为直接深度 token 的 JEPA 式对齐；移除显式高程补全和
 > teacher-grid 切换。Stage1/2/3 仍使用 `ActorCriticAttention` 教师结构。
@@ -138,9 +138,10 @@ Stage4 学生 Critic 保持特权 MLP，观测组与教师 Critic 相同。
   `1.6 m × 1.0 m`、分辨率 `0.1 m`、`x ∈ [-0.8, 0.8]`、`y ∈ [-0.5, 0.5]`。
 - Stage4 `head_mid360_scanner`：`RayCasterLidarCfg + Mid360GridPatternCfg`，
   `180×32=5760` 条静态网格射线，10 Hz 更新；输入直接使用 `ray_hits_b` 和
-  `ray_hits_mask` 重组为结构化深度图；`mesh_prim_paths` 同时包含地面与
-  机器人腿连杆（thigh/calf/foot），并开启 `update_mesh_ids=True`，使深度图
-  包含真实部署环境的身体自遮挡点。
+  `ray_hits_mask` 重组为结构化深度图；`mesh_prim_paths` 同时包含地面、
+  机器人腿连杆（thigh/calf/foot）和头部 Mid360 组件，使深度图包含真实部署
+  环境的身体自遮挡点。`update_mesh_ids=False`：腿连杆仍参与射线检测，但
+  v0.2.0 移除 body-label 观测后不再需要逐射线的 `ray_mesh_ids` 缓冲。
 
 ---
 
@@ -390,7 +391,7 @@ L = PPO_surrogate
 
 ### 4.5 Stage4 配置
 
-- `num_steps_per_env=60`
+- `num_steps_per_env=48`
 - `max_iterations=8001`
 - 3 epochs × 32 mini-batches
 - 初始学习率 `5e-4`，`desired_kl=0.01` 自适应调度

@@ -1,6 +1,6 @@
 # 总结：Go2-Mid360Depth-10Hz-GRU 训练管线现状
 
-> **日期**: 2026-12-06；**更新**: 2026-12-14
+> **日期**: 2026-12-06；**更新**: 2026-12-15
 > **范围**: Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU 环境当前的配置、底层架构与训练流程
 > **状态**: v0.1.9 三阶段管线已跑通；Stage1/2 为教师 PPO，Stage3 为学生蒸馏。修复 USD 模型并完成后续训练管线修复后，GRU 学生地形等级已达到约 **5.5**。
 
@@ -106,19 +106,82 @@ proprio(235) + scan_latent(32) + privilege_latent(32) = 299 ──► actor MLP(
 
 ### 4.1 学生网络架构
 
-`rsl_rl/modules/student_teacher_depth_image_recurrent.py`：
+实现：`rsl_rl/modules/student_teacher_depth_image_recurrent.py`（`StudentTeacherDepthImageRecurrent`）。
+学生每个控制步的前向流程如下（维度均以当前配置实测）：
 
+```text
+mid360_depth [B, 5761]
+  = depth_scan(32×180 = 5760) + depth_image_age(1)
+  │
+  ├─ 前 5760 维 ─► reshape [B, 1, 32, 180]
+  │                 └─► StudentDepthCNN（水平循环卷积 1→16→32→64，k=5，
+  │                     AdaptiveAvgPool → 64，Linear 64→32）
+  │                     ─► depth_cnn_latent [B, 32]
+  │
+  └─ 第 5761 维 = depth_image_age（10Hz 深度帧年龄，max_age=5，scale=5）
+
+proprioception_noised [B, 6, 47]（帧主序，旧帧→新帧）
+  └─ 按时间主序展平 ─► prop_all [B, 282]（282 = 6 × 47）
+       ├─ 尾部 47 维 ─► prop_latest [B, 47]（最新帧）
+       └─ 全量 282 维 ─► student_obs_normalizer（当前关闭）后送 actor
+
+GRU 分支：
+  [prop_latest(47), depth_image_age(1), depth_cnn_latent(32)] = 80
+    ─► gru_input_mlp：Linear 80→128 → ELU → Linear 128→64 ─► [B, 64]
+    ─► memory_s / GRU(input=64, hidden=256, layers=1) ─► [B, 256]
+    ─► gru_output_mlp：Linear 256→128 → ELU → Linear 128→64 ─► [B, 64]
+    ─► 按通道切分 ─► depth_latent [B, 32] + privilege_latent [B, 32]
+
+动作头：
+  [prop_all(282), depth_latent(32), privilege_latent(32)] = 346
+    ─► student MLP：346→512→256→128→12 ─► action_mean [B, 12]
+    ─► std [B, 12]（scalar，init 0.05）
 ```
-depth(5760) ──► StudentDepthCNN ──► depth_latent(32)
-prop_latest(47) + age(1) + depth_latent(32) = 80 ──► input_mlp(80→128→64)
-  ──► GRU(64→256) ──► gru_output_mlp(256→128→64)
-  ──► depth_latent(32) + privilege_latent(32)
-  ──► student_MLP(282+32+32=346 → 512→256→128→12)
-```
+
+`282` 的来源是 6 帧本体历史，每帧 47 维（`proprioception_noised` 观测项）：
+
+| 观测项 | 维度 | 说明 |
+|---|---:|---|
+| `phase`（sin/cos） | 2 | 步态周期相位，周期 0.7 s |
+| `velocity_commands` | 3 | vx / vy / ωz |
+| `imu_ang_vel` | 3 | 机身角速度 |
+| `projected_gravity` | 3 | 投影重力 |
+| `joint_pos_rel` | 12 | 12 个关节的相对位置 |
+| `joint_vel_rel` | 12 | 12 个关节速度 |
+| `actions` | 12 | 上一步动作 |
+| **每帧合计** | **47** | **6 × 47 = 282** |
 
 关键点：
-- `prop_latest` 从帧主序组 `(B,6,47)` 经时间主序展平后取尾部 47 维，**最新帧提取正确**；
-- GRU 输出两个 32 维嵌入：`depth_latent`（对齐教师 `scan_latent`）与 `privilege_latent`（对齐教师 `privilege_latent`）。
+
+- `prop_latest` 从帧主序组 `(B, 6, 47)` 按时间主序展平后取尾部 47 维，**最新帧提取正确**；
+  观测组必须设置 `flatten_history_dim=False`，否则默认的 term-major 展平会让尾部切片不再是
+  同一帧的所有观测项。
+- `num_student_basic_obs`（282）与 `proprio_per_frame`（47）由 `obs.shape` 自动推断
+  （`282 // 6`），不是硬编码常量；硬编码的只有 `history_length=6` 这一处断言。
+- `depth_aux_dim` 也是自动推断的：`depth 观测总维数 − 32×180×1 = 1`，即只有
+  `depth_image_age`；以后若在深度组追加辅助通道，GRU 输入宽度会同步变化。
+- GRU 输出 64 维后**显式切分**为两个 32 维嵌入：`depth_latent`（对齐教师 `scan_latent`）
+  与 `privilege_latent`（对齐教师 `privilege_latent`）。
+- `student_obs_normalizer` 只作用于送入 actor 的 `prop_all`；GRU 输入分支使用的是原始
+  `prop_latest`（当前 `student_obs_normalization=False`，实际为 `Identity`）。
+- GRU 隐藏状态跨控制步保留，环境 `done` 时由 `reset(dones)` 置零；训练时按
+  `gradient_length=10` 做截断 BPTT。
+- `StudentDepthCNN` 的三层卷积都用水平循环 padding（左右各拼 2 列），保证 360° 方位角
+  首尾相接；垂直方向由 `padding=(2, 0)` 零填充。
+
+学生侧参数量（当前配置实例化后 `torch.numel` 实测）：
+
+| 模块 | 结构 | 参数量 |
+|---|---|---:|
+| `depth_cnn` | Conv 1→16→32→64（k=5）+ AdaptiveAvgPool + Linear 64→32 | 66,592 |
+| `gru_input_mlp` | 80→128→64 | 18,624 |
+| `memory_s` | GRU 64→256，1 层 | 247,296 |
+| `gru_output_mlp` | 256→128→64 | 41,152 |
+| `student` | 346→512→256→128→12 | 343,436 |
+| `std` | 12 维动作噪声 | 12 |
+| **可训练合计** | 学生路径 + `std` | **717,112** |
+| 冻结教师 | ScanEncoder + PrivilegeEncoder + MLP(299→12) | 349,996 |
+| **模型总计** | | **1,067,108** |
 
 ### 4.2 教师镜像与冻结
 
