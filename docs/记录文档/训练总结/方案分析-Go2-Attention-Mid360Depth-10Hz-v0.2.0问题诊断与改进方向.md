@@ -99,14 +99,14 @@ AME-2 的建图流水线是**轻量几何投影 + 学习式补全**，不是传�
 
 ```
 深度点云 → 投影到局部 2D 网格 (纯几何, 已知内参+姿态)
-         → 轻量 CNN 预测高程 + 不确定性 (学习)
+         → 浅层 U-Net 预测高程 + 不确定性 (学习)
          → 里程计融合到全局网格 (概率胜者通吃, 非优化)
          → 查询机器人周围的局部网格 → 输入策略
 ```
 
 关键设计选择：
 - **显式几何投影**：用已知的相机内参和机器人姿态，把深度点投影到世界坐标系网格。这不是 SLAM，只是坐标变换（约 5 行代码）。
-- **CNN 完成 + 去噪**：投影后的局部网格有空洞（遮挡），用轻量 CNN 预测每格的高程值和不确定性。
+- **U-Net 补全 + 去噪**：投影后的局部网格有空洞（遮挡），用浅层 U-Net (gated residual) 预测每格的高程值和不确定性，选择性信任清晰区域、补全遮挡区域。
 - **概率融合而非优化**：融合用概率胜者通吃策略，不需要位姿图优化或回环检测。
 - **仿真和真实运行同一套建图代码**：训练时就在线建图，直接缩小 sim2real gap。
 
@@ -267,25 +267,48 @@ AME-2 和 GRU 的成功恰恰说明：**把几何确定的部分交给几何，�
 
 **关键**：这只用了重力向量，不需要里程计，不需要 SLAM。重力向量是 IMU 的原始输出（200Hz），零计算成本。
 
-#### 4.2.2 Neural Elevation Predictor（轻量 CNN，学习）
+#### 4.2.2 Neural Elevation Predictor（浅层 U-Net + Gated Residual，学习）
 
 ```
-输入：局部高程网格 [17×11×3]
+输入：局部高程网格（几何投影后） [17×11×1]  (仅 height，mask 由 NaN 隐式表示)
 输出：补全高程 [17×11×1] + 不确定性 [17×11×1]
 
-结构：3-4 层轻量 CNN（类似 DepthTokenEncoder 的 backbone）
-  Conv2d(3→16, k3) → Conv2d(16→32, k3) → Conv2d(32→2, k3)
-  参数量：< 5K
+结构：浅层 U-Net + gated residual（同 AME-2 Section V-B）
+  Encoder: 3 层 Conv2d + stride-2 下采样 (1→16, 16→32, 32→64)
+  Bottleneck: 64-d, 3×3 grid
+  Decoder: 3 层转置卷积上采样 + skip connection 拼接
+  三路输出头 (各为 Conv2d→1):
+    ├─ raw_pred [17×11×1]     — 原始高程预测
+    ├─ log_variance [17×11×1]  — 不确定性 (log-σ²)
+    └─ gate [17×11×1]          — 门控图 (sigmoid)
 
-训练：贝叶斯学习（预测 log-variance），在随机地形数据上预训练或与策略联合训练
+  Gated Residual (核心机制):
+    final_elevation = gate ⊙ raw_pred + (1 - gate) ⊙ input
+    其中 ⊙ 表示逐元素乘。gate→0 时信任原始投影值（精确区域）；
+    gate→1 时用网络预测覆盖（遮挡/噪声区域）。
+
+  参数量：~15-25K
+
+训练：β-NLL loss (β=0.5)
+  L = (|pred - gt|² / σ² + log σ²) · stopgrad(σ^(2β))
+  在随机地形数据上预训练或与策略联合训练。β<1 降低难样本的权重，
+  避免在极高不确定性区域上过度惩罚。
 ```
 
-这个网络的作用只是去噪和补全——投影后的网格可能有空洞（遮挡/远距离），CNN 利用局部模式填充合理值。
+**设计要点**：
+- **Skip connections** 让 decoder 可引用 encoder 的低层空间细节，对空洞补全和边界去噪至关重要
+- **Gated residual** 实现"选择性信任"：清晰区域保留几何投影值，遮挡区域网络补全
+- **不确定性估计** 需要多尺度感受野，U-Net 结构天然适合这种上下文推理
+- 纯 CNN（无 skip + 无 gate）会不分青红皂白对所有 cell 做变换，无法区分可靠/不可靠区域
 
-#### 4.2.3 持久全局网格 + 概率融合
+#### 4.2.3 持久机器人中心网格 + 概率融合
 
 ```
-全局网格：31×31（覆盖机器人周围 ~3m×3m，分辨率 ~10cm）
+机器人中心持久网格：31×31（覆盖机器人周围 ~3m×3m，分辨率 ~10cm）
+
+> **说明**："全局"是相对于单帧局部网格 (17×11) 而言，而非 SLAM 意义上的世界固定地图。
+> 网格始终以机器人为中心，随机器人移动而滑动——里程计 warp 平移网格，新 region 进入边界，
+> 已离开的 region 被丢弃。跨时间步持久保持，累积多帧观测。
 内存：elevation [31×31] + uncertainty [31×31] + age [31×31]
 
 更新（10Hz，收到新深度帧时）：
@@ -366,7 +389,7 @@ L_masked_elevation_MSE = masked MSE(student_elevation, teacher_elevation)
 
 ```
 第一阶段（warmup, ~500-1000 iter）：
-  - 冻结 Neural Elevation Predictor（或用预训练权重）
+  - 冻结 Neural Elevation Predictor（U-Net，或用预训练权重）
   - 仅优化 AME-2 Encoder + Actor MLP
   - 损失：L_action_MSE + L_map_embed_MSE
   - 大学习率 (1e-3)
@@ -407,8 +430,24 @@ L_masked_elevation_MSE = masked MSE(student_elevation, teacher_elevation)
 
 如果推荐方案验证成功后，可以考虑进一步减少几何依赖：
 
-### 5.1 Latent Terrain Memory（方案 D）
+### 5.1 Learned Projection（方案 D）— 对应阶段 1.5
 
+**可参考工作：DPL (Sun et al., 2025, RSS 2026 under review)** [arxiv.org/abs/2510.07152](https://arxiv.org/abs/2510.07152)
+
+DPL 在双足人形机器人上验证了 learned projection + 显式 heightmap 的路线：
+```
+depth image → CNN encoder → 压缩空间特征
+proprioceptive history → MLP → query tokens
+→ Cross-Attention Transformer (proprio 做 query, depth 做 key/value)
+→ GRU 时序融合
+→ 粗略 heightmap 预测 (MSE 监督)
+→ 条件 U-Net 细化 (L1 监督)
+```
+
+关键区别：DPL **不用射线几何投影**，而是让 cross-attention 隐式学习 depth pixels → world heightmap 的映射。
+但它仍然输出**显式 heightmap** 作为中间表征，不是完全隐式的。这验证了渐进路线的合理性。
+
+我们的对应方案：
 ```
 不用显式 elevation grid，改用 persistent latent feature grid：
 
@@ -422,10 +461,26 @@ control: latent grid → attention → actor
   - 这本质上是 learned projection
 ```
 
-可行性：需要大量训练数据让 CNN 学会隐式投影。适合在推荐方案成功后的下一步探索。
+可行性：DPL 已验证了这条路的可行性。需要更多训练数据但相比完全隐式方案更可控。适合在推荐方案成功后的下一步探索。
 
-### 5.2 完全隐式方案（方案 E，最大胆）
+### 5.2 完全隐式方案（方案 E，最大胆）— 对应渐进路线阶段 2
 
+**可参考工作 A：LocoMamba (Xue et al., 2025)** [arxiv.org/abs/2508.11849](https://arxiv.org/abs/2508.11849)
+
+```
+depth image → compact CNN → spatial feature map → patchify → visual tokens [N×D]
+proprioceptive → MLP → proprio token [1×D]
+→ concat → Mamba SSM stack (selective state-space scan)
+→ 直接输出动作
+```
+
+完全无显式网格，无投影，无世界坐标系。Mamba SSM 通过序列扫描在 token 间隐式建模空间关系。
+
+**可参考工作 B：RMA 深度视觉变体 (Kumar et al., RSS 2021 + 后续工作)**
+
+原始 RMA 用 ConvNet → RNN 直接从深度图映射到 latent，在 latent 空间中与特权教师对齐。
+
+我们的对应方案：
 ```
 depth → CNN → flat latent
       → cross-attention with learned world-frame queries → terrain tokens
@@ -435,17 +490,29 @@ depth → CNN → flat latent
 类似 Perceiver IO 的设计
 ```
 
-可行性：理论可行但训练极难。Perceiver 类架构需要海量数据才能收敛到合理的隐式空间推理。不建议作为首选。
+可行性：LocoMamba 已初步验证，但 sim2real gap 较大，训练难度高。Perceiver 类架构需要海量数据才能收敛到合理的隐式空间推理。不建议作为首选。
 
 ### 5.3 渐进式端到端路线
 
 ```
 阶段 1 (当前推荐)：几何投影 + 学习后处理 + 持久网格
+   参考：AME-2 (ETH RSL, Science Robotics 2025)
+   特征：射线几何投影 → U-Net 去噪 → 持久网格 → MHA → Actor
+   已验证：ANYmal-D (四足) + TRON1 (双足)
+
 阶段 2 (成功后)：learned projection (CNN 内化投影)
-阶段 3 (远期末)：完全隐式方案 (attention-only)
+   参考：DPL (Sun et al., 2025)
+   特征：CNN + Cross-Attention 隐式学习 depth→world 映射，仍输出显式 heightmap
+   已验证：双足人形机器人
+
+阶段 3 (远期末)：完全隐式方案 (attention/SSM-only)
+   参考：LocoMamba (Xue et al., 2025)
+   特征：无网格、无投影、无世界坐标系，Mamba SSM 隐式建模空间关系
+   已验证：初步 (Go2 仿真)
 ```
 
 每个阶段验证成功后再推进下一阶段，降低风险。
+AME-2 → DPL → LocoMamba 恰好形成一条从几何到隐式的完整光谱。
 
 ---
 
@@ -462,9 +529,9 @@ depth → CNN → flat latent
 | `go2_loco_attention_walk_mid360_depth_10hz_cfg.py` | 修改 | 增加 depth→grid 投影的参数配置 |
 | `attention_distillation.py` | 修改 | 调整损失函数（移除 token cosine，增加 elev MSE） |
 | `attention_distillation_runner.py` | 修改 | 适配新的模块接口 |
-| 新增 `elevation_grid_memory.py` | 新增 | 持久全局网格 + warp + 融合 |
+| 新增 `elevation_grid_memory.py` | 新增 | 持久机器人中心网格 + warp + 融合 |
 | 新增 `ame2_encoder.py` | 新增 | AME-2 Encoder（全局+局部 MHA） |
-| 新增 `neural_elevation_predictor.py` | 新增 | 轻量 CNN 去噪补全 |
+| 新增 `neural_elevation_predictor.py` | 新增 | 浅层 U-Net (gated residual) 去噪补全 |
 | 测试文件 | 新增/修改 | 各模块的单元测试 |
 
 ### 6.2 分阶段实施
@@ -478,13 +545,13 @@ depth → CNN → flat latent
 
 **P1（3-5 天）：引入重力对齐的高程网格**
 - 实现 depth→世界坐标投影（仅用重力向量）
-- 实现 NeuralElevationPredictor（轻量 CNN）
+- 实现 NeuralElevationPredictor（浅层 U-Net + gated residual）
 - 教师 tokens 改为从真实高程网格提取（而非直接使用 mapScans 展平）
 - 学生对齐目标改为 masked elevation MSE + map embedding MSE
 - 目标：解决空间失配问题
 
 **P2（~1 周）：持久网格 + 里程计 warp**
-- 实现持久全局网格（31×31）
+- 实现持久机器人中心网格（31×31, ~3m×3m）
 - 实现里程计 warp（50Hz grid shift）
 - 实现概率融合（10Hz update）
 - 实现 AME-2 Encoder（全局+局部 MHA）
@@ -589,7 +656,7 @@ SlotMiTA 试图用一个 SlotEncoder 统一处理所有这些——在单 query 
 
 ### 一句话描述
 
-> 深度图经重力投影到世界系高程网格，CNN 去噪补全后融合进持久网格，50Hz 用里程计 warp 读取，AME-2 Encoder (全局+局部 MHA) 提取地图嵌入，与 prop_all (282-d, 无 LSIO 压缩) 拼接后直送 Actor MLP。
+> 深度图经重力投影到世界系高程网格，浅层 U-Net (gated residual) 去噪补全后融合进持久机器人中心网格，50Hz 用里程计 warp 读取，AME-2 Encoder (全局+局部 MHA) 提取地图嵌入，与 prop_all (282-d, 无 LSIO 压缩) 拼接后直送 Actor MLP。
 
 ### 管线数据流
 
@@ -599,7 +666,7 @@ SlotMiTA 试图用一个 SlotEncoder 统一处理所有这些——在单 query 
 │    depth [5760]                                              │
 │      → 射线投影 (重力向量, 纯几何)                             │
 │      → 局部高程网格 [17×11×3]                                 │
-│      → NeuralElevationPredictor (CNN, ~5K params)            │
+│      → NeuralElevationPredictor (U-Net, ~15-25K params)      │
 │      → clean elevation + uncertainty [17×11×2]               │
 │      → 融合进 PersistentWorldGrid [31×31×3]                   │
 │        (概率胜者通吃, 同 AME-2 Eq.6-8)                        │
@@ -632,10 +699,10 @@ SlotMiTA 试图用一个 SlotEncoder 统一处理所有这些——在单 query 
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| 全局网格尺寸 | 31×31 | 覆盖 ~3m×3m, 分辨率 ~10cm |
+| 持久网格尺寸 | 31×31 | 机器人中心，覆盖 ~3m×3m, 分辨率 ~10cm |
 | 局部窗口 | 17×11 | 与教师一致 |
 | 网格通道 | 3 | elevation + uncertainty + age |
-| CNN 参数量 | ~5K | 去噪补全，极轻量 |
+| U-Net 参数量 | ~15-25K | 浅层 U-Net + gated residual，去噪补全 |
 | AME-2 Encoder 参数量 | ~50K | MHA 8 heads, 64 dim |
 | Actor | 346→512→256→128→12 | 约 300K |
 | 学生总参数（部署） | ~350K | 远小于当前 v0.2.0 的 567K |
