@@ -53,6 +53,12 @@ parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument("--agent", type=str, default="rsl_rl_cfg_entry_point", help="Agent config entry point.")
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment.")
 parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
+parser.add_argument(
+    "--warmup_checkpoint",
+    type=str,
+    default=None,
+    help="Elevation warm-up checkpoint to initialize the geometric front-end.",
+)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -164,6 +170,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfgAttention):
     if agent_cfg.resume or is_distillation:
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         runner.load(resume_path)
+
+    if args_cli.warmup_checkpoint:
+        print(f"[INFO]: Loading warm-up front-end from: {args_cli.warmup_checkpoint}")
+        runner.alg.policy.load_warmup(args_cli.warmup_checkpoint)
 
     os.makedirs(os.path.join(log_dir, "params"), exist_ok=True)
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)

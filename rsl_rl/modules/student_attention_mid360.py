@@ -370,6 +370,26 @@ class StudentAttentionAME2(nn.Module):
         self.teacher.eval()
         return self
 
+    def load_warmup(self, path: str, strict: bool = True) -> None:
+        """Load the pre-warmed geometric front-end weights.
+
+        ``path`` points to a warm-up checkpoint written by
+        ``train_elevation_warmup.py`` whose top-level keys match the module
+        attribute names below. The teacher and actor weights are untouched.
+        """
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        for name, module in (
+            ("pose_estimator", self.pose_estimator),
+            ("displacement_estimator", self.displacement_estimator),
+            ("elevation_predictor", self.elevation_predictor),
+            ("ray_projection", self.ray_projection),
+        ):
+            if name in checkpoint:
+                module.load_state_dict(checkpoint[name], strict=strict)
+                print(f"[INFO] Loaded {name} from warm-up checkpoint: {path}")
+            else:
+                print(f"[WARNING] Warm-up checkpoint missing '{name}', skipped.")
+
     def load_state_dict(self, state_dict, strict: bool = True):
         if any("student_" in key for key in state_dict):
             student_keys = {k[len("student_") :]: v for k, v in state_dict.items() if k.startswith("student_")}
