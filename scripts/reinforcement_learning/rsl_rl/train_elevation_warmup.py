@@ -38,7 +38,9 @@ parser.add_argument("--task", type=str, default=TASK, help="Name of the task.")
 parser.add_argument("--agent", type=str, default="rsl_rl_distillation_cfg_entry_point", help="Agent config entry point.")
 parser.add_argument("--num_envs", type=int, default=256, help="Number of environments.")
 parser.add_argument("--max_steps", type=int, default=20000, help="Total supervised steps.")
-parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate.")
+parser.add_argument("--lr", type=float, default=1e-3, help="Initial learning rate (cosine start).")
+parser.add_argument("--lr_min", type=float, default=1e-5, help="Minimum learning rate (cosine end).")
+parser.add_argument("--no_cosine", action="store_true", default=False, help="Disable cosine LR decay.")
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment.")
 parser.add_argument("--freeze_checkpoint", type=str, default=FREEZE_CHECKPOINT, help="Frozen GRU policy checkpoint.")
 cli_args.add_rsl_rl_args(parser)
@@ -135,6 +137,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         elevation_predictor,
         ray_projection,
         learning_rate=args_cli.lr,
+        lr_min=args_cli.lr_min,
+        total_steps=args_cli.max_steps,
+        cosine_schedule=not args_cli.no_cosine,
         device=device,
     )
 

@@ -28,6 +28,9 @@ class ElevationWarmup:
         elevation_predictor: nn.Module,
         ray_projection: nn.Module,
         learning_rate: float = 1e-3,
+        lr_min: float = 1e-5,
+        total_steps: int | None = None,
+        cosine_schedule: bool = True,
         optimizer: str = "adam",
         max_grad_norm: float = 1.0,
         device: str = "cpu",
@@ -40,11 +43,22 @@ class ElevationWarmup:
         self.ray_projection = ray_projection.to(device)
         self.max_grad_norm = max_grad_norm
         self.beta_nll = beta_nll
+        self.base_lr = learning_rate
+        self.lr_min = lr_min
 
         params = list(self.pose_estimator.parameters()) + list(
             self.displacement_estimator.parameters()
         ) + list(self.elevation_predictor.parameters())
         self.optimizer = resolve_optimizer(optimizer)(params, lr=learning_rate)
+
+        # Cosine decay from learning_rate to lr_min over total_steps optimizer
+        # steps; helps the coupled pose->elevation optimisation settle instead of
+        # oscillating at a constant high learning rate.
+        self.scheduler = None
+        if cosine_schedule and total_steps is not None and total_steps > 0:
+            self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                self.optimizer, T_max=int(total_steps), eta_min=lr_min
+            )
 
     def train(self) -> None:
         self.pose_estimator.train()
@@ -132,6 +146,7 @@ class ElevationWarmup:
                 "elevation_mse": elev_mse_value,
                 "elevation_mae": elev_mae,
                 "skipped": 1.0,
+                "lr": self.optimizer.param_groups[0]["lr"],
             }
 
         self.optimizer.zero_grad()
@@ -143,6 +158,8 @@ class ElevationWarmup:
             self.max_grad_norm,
         )
         self.optimizer.step()
+        if self.scheduler is not None:
+            self.scheduler.step()
 
         return {
             "pose_loss": pose_loss.item(),
@@ -151,4 +168,5 @@ class ElevationWarmup:
             "elevation_mse": elev_mse_value,
             "elevation_mae": elev_mae,
             "skipped": 0.0,
+            "lr": self.optimizer.param_groups[0]["lr"],
         }
