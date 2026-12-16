@@ -37,6 +37,7 @@ class ElevationWarmup:
         beta_nll: float = 0.5,
         elevation_l1_weight: float = 1.0,
         elevation_grad_weight: float = 0.5,
+        elevation_gate_weight: float = 0.05,
     ) -> None:
         self.device = device
         self.pose_estimator = pose_estimator.to(device)
@@ -47,6 +48,7 @@ class ElevationWarmup:
         self.beta_nll = beta_nll
         self.elevation_l1_weight = elevation_l1_weight
         self.elevation_grad_weight = elevation_grad_weight
+        self.elevation_gate_weight = elevation_gate_weight
         self.base_lr = learning_rate
         self.lr_min = lr_min
 
@@ -85,6 +87,7 @@ class ElevationWarmup:
         elevation_gt: torch.Tensor,
         elevation_mask: torch.Tensor,
         hole_value: float = -3.0,
+        delta_mask: torch.Tensor | None = None,
     ) -> dict[str, float]:
         """One supervised step.
 
@@ -95,9 +98,12 @@ class ElevationWarmup:
             angle_gt: ``[B, 2]`` (pitch, roll).
             d_gt: ``[B, 3]`` lidar->base offset in the horizontal base frame.
             delta_gt: ``[B, 4]`` (dx, dy, dz, dyaw) world increments.
-            elevation_gt: ``[B, 30, 30]`` denormalized teacher elevation.
-            elevation_mask: ``[B, 30, 30]`` bool mask of observed cells.
+            elevation_gt: ``[B, 30, 30]`` elevation GT, ``z`` relative to the base
+                (negative below the base), consistent with ``ray_projection``.
+            elevation_mask: ``[B, 30, 30]`` bool mask of valid GT cells.
             hole_value: value marking unobserved projection cells.
+            delta_mask: optional ``[B]`` bool mask selecting displacement samples
+                (environments that were reset on this step are excluded).
 
         Returns:
             Loss means keyed by name.
@@ -112,12 +118,19 @@ class ElevationWarmup:
         local_elev = self.ray_projection(depth_ranges, pitch, roll, d_pred)
         valid = (local_elev > hole_value + 1e-6).float()
         elev_in = torch.stack([local_elev.clamp(-3.0, 3.0), valid], dim=1)
-        elevation, log_var = self.elevation_predictor(elev_in)
+        elevation, log_var, gate = self.elevation_predictor(elev_in, return_gate=True)
 
         delta_pred = self.displacement_estimator(proprio[:, -1], prev_proprio)
 
-        pose_loss = nn.functional.mse_loss(angle, angle_gt) + nn.functional.mse_loss(d_pred, d_gt)
-        disp_loss = nn.functional.mse_loss(delta_pred, delta_gt)
+        angle_loss = nn.functional.mse_loss(angle, angle_gt)
+        d_loss = nn.functional.mse_loss(d_pred, d_gt)
+        pose_loss = angle_loss + d_loss
+        if delta_mask is not None and delta_mask.any():
+            disp_loss = nn.functional.mse_loss(delta_pred[delta_mask], delta_gt[delta_mask])
+        elif delta_mask is not None:
+            disp_loss = torch.zeros((), device=self.device)
+        else:
+            disp_loss = nn.functional.mse_loss(delta_pred, delta_gt)
 
         with torch.no_grad():
             elev_mae = (elevation - elevation_gt).abs()[elevation_mask].mean().item() if elevation_mask.any() else 0.0
@@ -148,12 +161,20 @@ class ElevationWarmup:
         grad_loss = gx[mdx].mean() if mdx.any() else torch.zeros((), device=self.device)
         grad_loss = grad_loss + (gy[mdy].mean() if mdy.any() else torch.zeros((), device=self.device))
 
+        # Pass-through pressure: the geometric measurement is exact where a ray
+        # returned, so penalise the gate on observed cells. Without it the
+        # optimiser drifts to gate~0.95 (preferring its own smooth output) and the
+        # stair edges carried by the measurement are lost.
+        obs_cells = valid > 0.5
+        gate_loss = gate[obs_cells].mean() if obs_cells.any() else torch.zeros((), device=self.device)
+
         loss = (
             pose_loss
             + disp_loss
             + elev_loss
             + self.elevation_l1_weight * elev_l1
             + self.elevation_grad_weight * grad_loss
+            + self.elevation_gate_weight * gate_loss
         )
 
         # Safety net: if any loss term is non-finite, skip the step so a bad
@@ -163,8 +184,11 @@ class ElevationWarmup:
             self.optimizer.zero_grad()
             return {
                 "pose_loss": 0.0,
+                "angle_loss": 0.0,
+                "d_loss": 0.0,
                 "displacement_loss": 0.0,
                 "elevation_loss": 0.0,
+                "elevation_gate": 0.0,
                 "elevation_mse": elev_mse_value,
                 "elevation_mae": elev_mae,
                 "skipped": 1.0,
@@ -185,8 +209,15 @@ class ElevationWarmup:
 
         return {
             "pose_loss": pose_loss.item(),
+            "angle_loss": angle_loss.item(),
+            "d_loss": d_loss.item(),
             "displacement_loss": disp_loss.item(),
-            "elevation_loss": elev_loss.item(),
+            "elevation_loss": (elev_loss + self.elevation_l1_weight * elev_l1
+                               + self.elevation_grad_weight * grad_loss).item(),
+            "elevation_nll": elev_loss.item(),
+            "elevation_l1": elev_l1.item(),
+            "elevation_grad": grad_loss.item(),
+            "elevation_gate": gate_loss.item(),
             "elevation_mse": elev_mse_value,
             "elevation_mae": elev_mae,
             "skipped": 0.0,

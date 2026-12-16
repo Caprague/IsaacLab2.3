@@ -103,11 +103,20 @@ class AttentionDistillation:
 
         Uses the wide-coverage height scan (3m x 3m -> 30x30, cell-aligned with the
         prediction grid) so every predicted cell is supervised, removing the
-        unconstrained outer ring. Scan values are positive base clearance (metres).
+        unconstrained outer ring.
+
+        The observation term stores the *positive* base clearance in metres
+        (``base_z - hit_z``, easier to read in the recorded observations) but the
+        network and ``RayProjection`` work with the AME-2 convention ``z``
+        relative to the sensor, i.e. **negative below the base**. The sign flip
+        happens here, in one single place, so the gated residual can act as a
+        true pass-through at observed cells (a flipped target forces the network
+        to regress the negation and smooths stair edges away).
         """
         scan = obs[self.elev_full_group]  # [B, 900]
         b = scan.shape[0]
-        gt = scan.reshape(b, _GRID_SIZE, _GRID_SIZE)  # [y, x]
+        gt = -scan.clamp(-2.0, 3.0)  # z relative to base, negative below
+        gt = gt.reshape(b, _GRID_SIZE, _GRID_SIZE)  # [y, x]
         mask = torch.isfinite(gt)
         gt = torch.where(mask, gt, torch.zeros_like(gt))
         return gt, mask

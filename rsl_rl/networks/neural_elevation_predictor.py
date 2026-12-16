@@ -5,13 +5,36 @@
 
 """Shallow U-Net with gated residual for elevation completion.
 
-The network denoises / inpaints a deterministic ray-projection grid. It outputs
-a predicted elevation and a log-variance per cell. A learned gate blends the
-raw input and the network prediction so confident observations can pass through
-unchanged while occluded cells are filled by learned priors.
+The network cleans up a deterministic ray-projection grid and inpaints cells that
+received no return. It outputs a predicted elevation and a log-variance per cell.
 
-The grid is padded to a multiple of four before the two stride-2 encoder stages
-and cropped back after decoding so the feature maps stay symmetric.
+Geometry-preserving design notes (v0.2.1, 2026-12-16)
+----------------------------------------------------
+Two properties matter for keeping stair edges sharp:
+
+1. **Validity-aware gated residual.** The grid stores ``z`` relative to the base
+   (negative below the base) and uses ``-3.0`` as the "no return" sentinel. A plain
+   ``gate*raw + (1-gate)*input`` blend leaks that sentinel into the output and, more
+   importantly, couples the gate decision between observed and empty cells: because
+   empty cells dominate (>= 45%), the loss pushes the gate towards 1 everywhere and
+   the network stops trusting the geometrically exact measurement where it exists.
+   The blend is therefore applied **only inside the valid mask**::
+
+       blended = gate * raw + (1 - gate) * measured
+       final   = valid * blended + (1 - valid) * raw
+
+   so empty cells are pure learned inpainting and observed cells can keep the
+   measurement bit-exact.
+
+2. **Single stride-2 stage.** A 30x30 grid with two stride-2 stages compresses the
+   finest feature map to 8x8, i.e. 0.4 m per feature cell - wider than a stair
+   tread. The decoder then cannot represent a one-cell step and regresses it into
+   a ramp. With one stride-2 stage (30 -> 15) plus a full-resolution decode that
+   sees the raw measurements, one-cell edges remain representable at ~20K params.
+
+``gate`` is initialised close to zero (its weights to zero, so it starts spatially
+constant) so training begins as a pure pass-through of the geometric projection and
+only learns to replace cells that are not trustworthy.
 """
 
 from __future__ import annotations
@@ -24,7 +47,7 @@ from rsl_rl.utils import resolve_nn_activation
 
 
 class NeuralElevationPredictor(nn.Module):
-    """U-Net + gated residual elevation completion.
+    """U-Net + validity-gated residual elevation completion.
 
     Input  ``[B, 2, H, W]`` (elevation + validity mask) and outputs
     ``pred [B, H, W]``, ``log_var [B, H, W]``.
@@ -39,6 +62,7 @@ class NeuralElevationPredictor(nn.Module):
         hole_value: float = -3.0,
         log_var_min: float = -10.0,
         log_var_max: float = 4.0,
+        gate_bias: float = -5.0,
     ) -> None:
         super().__init__()
         if len(enc_channels) != 3:
@@ -49,59 +73,73 @@ class NeuralElevationPredictor(nn.Module):
         # drives exp(log_var) to underflow and produces NaN during backward).
         self.log_var_min = float(log_var_min)
         self.log_var_max = float(log_var_max)
-        self.pad_size = (4 - self.grid_size % 4) % 4
+        # Pad to a multiple of two so the single stride-2 stage stays symmetric.
+        self.pad_size = (2 - self.grid_size % 2) % 2
         act = resolve_nn_activation(activation)
 
         c0, c1, c2 = enc_channels
-        # Encoder: two stride-2 stages (input padded to a multiple of 4).
-        self.enc1 = nn.Sequential(
-            nn.Conv2d(in_channels, c0, 3, 2, 1), nn.BatchNorm2d(c0), act
-        )
-        self.enc2 = nn.Sequential(
-            nn.Conv2d(c0, c1, 3, 2, 1), nn.BatchNorm2d(c1), act
-        )
-        self.bottleneck = nn.Sequential(
-            nn.Conv2d(c1, c2, 3, 1, 1), nn.BatchNorm2d(c2), act
-        )
+        # Encoder: one stride-2 stage (30 -> 15) followed by two stride-1 stages so
+        # the receptive field still covers neighbouring cells without destroying
+        # one-cell resolution.
+        self.enc1 = nn.Sequential(nn.Conv2d(in_channels, c0, 3, 2, 1), nn.BatchNorm2d(c0), act)
+        self.enc2 = nn.Sequential(nn.Conv2d(c0, c1, 3, 1, 1), nn.BatchNorm2d(c1), act)
+        self.bottleneck = nn.Sequential(nn.Conv2d(c1, c2, 3, 1, 1), nn.BatchNorm2d(c2), act)
 
-        # Decoder with one skip from enc1 and direct input reuse.
-        self.up1 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
-        self.dec1 = nn.Sequential(
-            nn.Conv2d(c2 + c0, c1, 3, 1, 1), nn.BatchNorm2d(c1), act
-        )
-        self.up2 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
-        self.dec2 = nn.Sequential(
-            nn.Conv2d(c1 + in_channels, c0, 3, 1, 1), nn.BatchNorm2d(c0), act
+        # Full-resolution decode: the upsampled bottleneck is concatenated with the
+        # raw measurements so ground-truth edges can be reproduced exactly.
+        self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
+        self.dec = nn.Sequential(
+            nn.Conv2d(c2 + in_channels, c1, 3, 1, 1), nn.BatchNorm2d(c1), act,
+            nn.Conv2d(c1, c0, 3, 1, 1), nn.BatchNorm2d(c0), act,
         )
 
         self.raw_head = nn.Conv2d(c0, 1, 3, 1, 1)
         self.logvar_head = nn.Conv2d(c0, 1, 3, 1, 1)
         self.gate_head = nn.Conv2d(c0, 1, 3, 1, 1)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # Start as a pass-through (sigmoid(-5) ~= 0.007): the measured elevation is
+        # geometrically exact where a ray hit, so the network must not begin by
+        # smoothing observed cells. The raw branch still receives a full-strength
+        # learning signal on empty cells, which is where inpainting happens.
+        nn.init.constant_(self.gate_head.bias, float(gate_bias))
+        nn.init.zeros_(self.gate_head.weight)
+
+    def forward(self, x: torch.Tensor, return_gate: bool = False):
         """Predict elevation and log-variance.
 
         Args:
-            x: ``[B, in_channels, H, W]``. Channel 0 is raw elevation and
-                channel 1 the validity mask.
+            x: ``[B, in_channels, H, W]``. Channel 0 is the ray-projected elevation
+                (``z`` relative to the base, ``hole_value`` where no return), channel
+                1 the validity mask.
+
+        Args:
+            x: Input grid (see above).
+            return_gate: Also return the blend gate, used by the warm-up loss to
+                keep observed cells close to a pass-through.
 
         Returns:
-            ``(elevation [B, H, W], log_var [B, H, W])``.
+            ``(elevation [B, H, W], log_var [B, H, W])`` or
+            ``(elevation, log_var, gate)`` when ``return_gate`` is set.
         """
         h, w = x.shape[2], x.shape[3]
         p = self.pad_size
-        x_pad = F.pad(x, (0, p, 0, p))
+        x_pad = F.pad(x, (0, p, 0, p)) if p else x
+
         enc1 = self.enc1(x_pad)
         enc2 = self.enc2(enc1)
         bn = self.bottleneck(enc2)
 
-        d1 = self.dec1(torch.cat([self.up1(bn), enc1], dim=1))
-        d2 = self.dec2(torch.cat([self.up2(d1), x_pad], dim=1))
-        d2 = d2[:, :, :h, :w]
+        dec = self.dec(torch.cat([self.up(bn), x_pad], dim=1))
+        dec = dec[:, :, :h, :w]
 
-        raw = self.raw_head(d2).squeeze(1)
-        log_var = self.logvar_head(d2).squeeze(1).clamp(self.log_var_min, self.log_var_max)
-        gate = torch.sigmoid(self.gate_head(d2).squeeze(1))
+        raw = self.raw_head(dec).squeeze(1)
+        log_var = self.logvar_head(dec).squeeze(1).clamp(self.log_var_min, self.log_var_max)
+        gate = torch.sigmoid(self.gate_head(dec).squeeze(1))
 
-        final = gate * raw + (1.0 - gate) * x[:, 0]
+        valid = (x[:, 1] > 0.5).to(raw.dtype)
+        measured = x[:, 0].clamp(self.hole_value, 2.0)
+        blended = gate * raw + (1.0 - gate) * measured
+        final = valid * blended + (1.0 - valid) * raw
+        if return_gate:
+            return final, log_var, gate
         return final, log_var

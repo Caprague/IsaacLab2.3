@@ -93,6 +93,14 @@ $\mathbf{R}_{\text{offset}}$ = 四元数 `(0.13132, 0.0, 0.99134, 0.0)` 对应�
 
 ### 3.1 PoseEstimator — 传感器帧 {S} → 水平 Base 帧 {H}
 
+> **2026-12-16 修正**：θ/φ 不再"全靠网络学"。IMU 投影重力 `g_b = Rᵀ(0,0,−1)` 直接给出解析解
+> `θ = asin(g_x)`、`φ = atan2(−g_y, −g_z)`（`g_z` 用单位模约束重建，因为观测 `scale=2, clip±1`
+> 把 z 裁死）。实测解析先验 0.024 rad（= 传感器噪声下限），纯学习版 20000 步仍停在 0.05 rad 且有
+> 系统偏置。网络只保留 `d_lidar_base` 回归头（以及可选、默认关闭的角度残差）。
+> 另注：`proprioception_noised` 的重力三元组下标随环境不同——GRU 环境 `[8:11]`，Attention 环境
+> `[6:9]`，由 `gravity_slice` 参数显式传入。
+
+
 对 Mid360 任一条射线：方向 $\mathbf{d}_S$（由 elevation/azimuth 确定），深度 $r$。
 
 **第一步 {S} → {B}**（已知固定刚体变换）:
@@ -198,8 +206,14 @@ $$(\Delta x, \Delta y, \Delta z, \Delta \psi) \gets (\Delta x + \delta x,\; \Del
        u = floor((x_H + 1.5) / 0.1)
        v = floor((y_H + 1.5) / 0.1)
        grid[u,v] = max(grid[u,v], z_H)
-  5. 输出: local_elevation [30×30×1], 未命中 cell = NaN
+  5. 输出: local_elevation [30×30×1], 未命中 cell = -3 (LIVOX_HOLE)
 ```
+
+> **符号约定（务必统一，2026-12-16 修正）**：网格存的是**相对 base 的 z**，
+> 即地面在 base 下方 → **负值**（俯视 amax 等价于"取每格最高表面"，与 AME-2
+> `zr = rel_z` 完全一致）。GT 必须用同一约定（`hit_z − base_z`），**不能**用
+> `base_z − hit_z` 的正离地高度：符号相反会让 gated residual 失去"透传"语义，
+> 网络需要额外回归一次取负，实测会把台阶抹成斜坡。
 
 ### 4.4 NeuralElevationPredictor（浅层 U-Net + gated residual）
 ```
@@ -211,11 +225,21 @@ $$(\Delta x, \Delta y, \Delta z, \Delta \psi) \gets (\Delta x + \delta x,\; \Del
   Decoder: ConvT2d(64→32,k3,s2,op1)+skip #  8→15
            ConvT2d(32→16,k3,s2,op1)+skip # 15→30
   三路输出 (Conv2d(16→1,k3)): raw_pred, log_var, gate
-  Gated:  final = sigmoid(gate)⊙raw + (1-sigmoid(gate))⊙input
+  Gated:  final = sigmoid(gate)⊙raw + (1-sigmoid(gate))⊙clamp(input, -3, 2)
+  gate 偏置初始化 = -2.0  → sigmoid≈0.12，起步即"近似透传"
 参数:  ~18K
 频率:  10Hz
-训练:  β-NLL (β=0.5)
+训练:  β-NLL (β=0.5) + 1.0·L1 + 0.5·水平梯度保持
 ```
+
+> **为什么 gate 必须从小值起步**：射线投影在"有回波"的 cell 上是几何精确的，
+> 网络只需要补洞/补遮挡。若 gate 初值≈0.5，等价于把自身平滑预测按 50% 混进观测
+> cell，台阶立刻被磨圆；实测旧权重在观测 cell 上 gate≈0.56、平坦区域仍残留
+> 0.23 m 的虚假起伏。偏置 -2 让训练从"透传"出发，只在不可信处学习替换。
+>
+> **为什么加 L1 + 梯度项**：β-NLL/MSE 对阶跃边缘是"平均解"，最优解就是把
+> 0.1 m 台阶回归成 0.1/2=0.05 m 的斜坡。L1 提供中位数解、梯度项逐对约束
+> Δpred≈Δgt，两者共同把台阶边缘"钉住"。
 
 ### 4.5 PersistentGrid
 ```
@@ -280,21 +304,37 @@ GRU策略(冻结)提供控制        GRU策略(冻结)提供参考动作       T
 
 **优化**: PoseEstimator, DisplacementEstimator, U-Net
 
+**监督范围**：`height_scanner_full`（`GridPatternCfg(resolution=0.1, size=(2.9, 2.9))`
+→ 30×30=900 点，cell 中心 −1.45…+1.45 与 `RayProjection` 网格逐格对齐），
+即 **U-Net 输出的 30×30 全域都有 GT**，不再只监督中心 17×11 子窗。
+（旧做法只覆盖 187/900 cell，外围 713 cell 完全无约束，实测外围 MAE 1.37 m。）
+
 **损失**:
 
-$$L_1 = \underbrace{\text{MSE}(\text{elev}_\text{pred}, \text{elev}_\text{gt})}_{\text{masked, only valid cells}} + \underbrace{\text{MSE}(\theta,\varphi,d_{xyz})}_{\text{pose}} + \underbrace{\text{MSE}(\delta x,\delta y,\delta z,\delta \psi)}_{\text{displacement}}$$
+$$
+L_1 = \underbrace{\text{MSE}(\theta,\varphi,d_{xyz})}_{\text{pose}}
++ \underbrace{\text{MSE}(\delta x,\delta y,\delta z,\delta \psi)}_{\text{displacement, reset 帧掩码}}
++ \underbrace{\beta\text{-NLL}(\text{elev}) + \lambda_{L1}\|\text{elev}-\text{gt}\|_1 + \lambda_{g}\|\Delta\text{elev}-\Delta\text{gt}\|_1}_{\text{masked, 30×30 全网格}}
+$$
+
+其中 $\lambda_{L1}=1.0,\ \lambda_{g}=0.5$，$\Delta$ 为水平（x/y 相邻 cell）差分。
+**reset 帧掩码**：episode 终止时 base 会被瞬移回出生点，位移 GT 会出现数米级跳变
+（旧实现直接把位移 loss 顶到 21.9 并污染最终权重），这些样本必须从位移监督中剔除。
 
 **过渡条件**（全部达标 → 阶段 2）:
 
 | 指标 | 阈值 |
 |------|------|
-| Masked Elev MAE | < 0.05 m |
+| Masked Elev MAE（**30×30 全网格**，含空洞 cell 补全） | < 0.05 m |
 | Pitch MAE | < 0.03 rad |
 | Roll MAE | < 0.03 rad |
 | d_xyz MAE | < 0.02 m |
 | δx,δy,δz MAE | < 0.005 m/step |
 | δψ MAE | < 0.01 rad/step |
 
+> 全网格口径比旧的 17×11 口径严格得多（近一半 cell 是无回波、纯补全）。若全网格难以压到
+> 0.05 m，可采用分层验收：中心 17×11 < 0.04 m 且外围 < 0.08 m。
+>
 > **为什么用 GRU 策略**: 随机策略下机器人频繁摔倒，地形观测分布极度偏斜。GRU 策略稳定行走，提供正常行走视角的地形数据。
 
 ### 5.3 阶段 2：策略克隆
@@ -439,7 +479,34 @@ $$L_3 = L_{\text{PPO}} + \lambda_{\text{act}} L_{\text{action}} + \lambda_{\text
 | 7 | 性能 | `RayProjection` 分块投影防 OOM；teacher 蒸馏目标由 3 次 forward 合并为 1 次 |
 | 8 | 滞空/持久 grid | `PersistentElevationGrid` 组件已实现并通过单测，但当前 stage4/预热训练用单帧路径，训练 mini-batch 时序与持久状态解耦；部署导出时再启用 |
 
-### 9.4 遗留项
+### 9.4 第二轮修复（2026-12-16 下午，详见修复记录）
+
+首轮 20000 步预热暴露出"外围乱飞 / 台阶变斜坡"，逐项定位后做了 5 处结构性修复：
+
+| # | 问题 | 修复 |
+|---|------|------|
+| 1 | `mid360_depth` 观测 `log_k=10, scale=2, clip=(0,2.5)` 使 **r > 0.41 m 的回波全部饱和成常数**，几何不可逆 | 高程管线改用米制 `mid360_depth_raw`（`log_k=0, scale=1`）；Attention 环境直接把 `Mid360Depth` 改成米制 |
+| 2 | 只监督中心 17×11（187/900 cell） | `height_scanner_full` 3 m×3 m @0.1 → 30×30 全网格监督（预热 + stage4） |
+| 3 | GT 用正离地高度，与网格 z 符号相反，破坏 gated 透传 | GT 统一为 `hit_z − base_z`（负值） |
+| 4 | PoseEstimator 时间平均 + 全靠学习，0.05 rad 卡死 | 因果 Conv + 重力解析先验（0.024 rad） |
+| 5 | U-Net 两级 stride-2（最细 8×8=0.4 m）无法表示一格台阶；门控被空洞 cell 拉到 ≈1 | 单级 stride-2 + 全分辨率解码；有效性感知 gated residual（`final = valid·blend + (1−valid)·raw`）+ 门控透传惩罚 |
+
+另修：位移 GT 剔除 reset 帧（旧实现末期 `displacement_loss` 冲到 21.9）。
+
+本地 8 env / 24 帧（seed 1234）对比（旧 20000 步 ckpt vs 新 **1500 步** ckpt）：
+
+| 指标 | 旧 | 新 |
+|------|----|----|
+| 全网格 MAE | 1.100 m | **0.088 m** |
+| 外围 MAE | 1.369 m | **0.101 m** |
+| 纯几何投影误差（观测 cell） | 1.18 m | **0.093 m** |
+| 平坦区虚假起伏 | 0.232 m | **0.019 m** |
+| 梯度比 pred/gt | 5.72 | **0.949** |
+| 位姿误差 pitch/roll | 0.044 / 0.056 rad | **0.025 / 0.024 rad** |
+
+> 结构变更后 v1~v3 的 `warmup_*.pt` 不再兼容，stage4 必须用 v4 预热权重。
+
+### 9.5 遗留项
 
 - **RolloutStorage float32 全量观测**是训练服务器 OOM 的最大隐患（4096 envs 约 5.6GB），
   本次按用户要求未改动；迁移后若批量上不去再行优化（float16 存储 or 降 num_steps_per_env）。

@@ -60,6 +60,10 @@ parser.add_argument("--freeze_checkpoint", type=str, default=None, help="Frozen 
 parser.add_argument("--out_dir", type=str, default=None, help="Output dir for curve.png / metrics.csv.")
 parser.add_argument("--camera_offset", type=float, nargs=3, default=(-2.6, 0.0, 1.5), help="Third-person camera offset.")
 cli_args.add_rsl_rl_args(parser)
+parser.add_argument(
+    "--gravity_slice", type=int, nargs=2, default=[8, 11], metavar=("START", "END"),
+    help="Projected-gravity triple inside one proprio frame (GRU env: 8 11).",
+)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 args_cli.enable_cameras = True  # needed for viewport camera state helpers
@@ -93,6 +97,11 @@ from isaaclab.utils.math import quat_apply  # noqa: E402
 from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper  # noqa: E402
 from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 import isaaclab_tasks  # noqa: F401
+
+def _depth_key(obs) -> str:
+    """Prefer the metric (un-compressed) depth group produced by the warm-up env."""
+    return "mid360_depth_raw" if "mid360_depth_raw" in obs else "mid360_depth"
+
 
 WARMUP_ROOT = os.path.join(PROJECT_ROOT, "logs", "rsl_rl", "Go2-ElevationWarmup")
 GRU_ROOT = os.path.join(PROJECT_ROOT, "logs", "rsl_rl", "Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU")
@@ -179,7 +188,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     proprio_dim = obs["proprioception_noised"].shape[-1]
     hist_len = obs["proprioception_noised"].shape[1]
 
-    pose_est = PoseEstimator(history_length=hist_len, proprio_dim=proprio_dim).to(device)
+    pose_est = PoseEstimator(
+        history_length=hist_len, proprio_dim=proprio_dim, gravity_slice=tuple(args_cli.gravity_slice)
+    ).to(device)
     disp_est = DisplacementEstimator(proprio_dim=proprio_dim).to(device)
     elev_net = NeuralElevationPredictor(grid_size=30).to(device)
     ray_proj = RayProjection(grid_size=30, resolution=0.1).to(device)
@@ -289,7 +300,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
             base_quat = robot.data.root_quat_w[0]
 
             proprio = obs["proprioception_noised"]
-            depth = obs["mid360_depth"][:, : ray_proj.dir_base.shape[0]]
+            depth = obs[_depth_key(obs)][:, : ray_proj.dir_base.shape[0]]
 
             angle, d_pred = pose_est(proprio)
             pitch_pred, roll_pred = angle[:, 0], angle[:, 1]
@@ -300,8 +311,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
 
             # elevation error over the FULL 30x30 grid vs wide-coverage height scan
             hs = scene.sensors["height_scanner_full"]
-            height_m = hs.data.pos_w[:, 2:3] - hs.data.ray_hits_w[..., 2]  # [1,900]
-            gt30 = height_m.reshape(-1, 30, 30)  # positive base clearance
+            # z relative to the base (negative below), matching RayProjection
+            height_m = hs.data.ray_hits_w[..., 2] - hs.data.pos_w[:, 2:3]  # [1,900]
+            gt30 = height_m.clamp(-3.0, 2.0).reshape(-1, 30, 30)
             mask = torch.isfinite(gt30)
             err = (pred - gt30).abs()
             mae = err[mask].mean().item() if mask.any() else float("nan")
@@ -323,10 +335,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
                     yaw = _quat_yaw(base_quat).item()
                     c, s = math.cos(yaw), math.sin(yaw)
                     bx, by, bz = (float(v) for v in base_pos)
-                    lz = pred[0].clamp(0.0, 2.0)
+                    lz = pred[0].clamp(-2.0, 0.0)
                     wx = bx + c * g_lx - s * g_ly
                     wy = by + s * g_lx + c * g_ly
-                    wz = bz - lz
+                    wz = bz + lz
                     pred_pts = torch.stack([wx, wy, wz], dim=-1).reshape(-1, 3)
                     m_pred.visualize(translations=pred_pts)
                     follow_camera(base_pos, base_quat)

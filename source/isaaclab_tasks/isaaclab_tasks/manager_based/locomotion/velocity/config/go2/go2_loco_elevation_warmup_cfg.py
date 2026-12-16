@@ -14,6 +14,10 @@ the elevation completion network can be supervised over the *entire* 30x30
 prediction grid (3m x 3m) instead of only the central 17x11 window.
 """
 
+from isaaclab.envs import mdp
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
+from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import RayCasterCfg, patterns
 from isaaclab.utils import configclass
 
@@ -41,3 +45,47 @@ class Go2ElevationWarmupEnvCfg(Go2LocomotionSkillEnvCfg_Stage3Student):
             debug_vis=False,
             mesh_prim_paths=["/World/ground"],
         )
+
+        # Raw metric depth for the elevation front-end.
+        #
+        # The inherited ``mid360_depth`` group belongs to the frozen GRU policy and
+        # applies ``log_k=10`` compression plus ``scale=2, clip=(0, 2.5)``. That
+        # combination saturates every return beyond ~0.41 m to a constant, so it
+        # cannot be inverted back to geometry. The elevation pipeline therefore
+        # reads this un-compressed copy (metres, ``log_k=0``) while the frozen
+        # policy keeps consuming the original term untouched.
+        self.observations.mid360_depth_raw = _make_raw_depth_group()
+
+
+def _make_raw_depth_group() -> ObsGroup:
+    """Un-compressed Mid360 depth (metres) + frame age, 5761 dims."""
+
+    @configclass
+    class Mid360DepthRaw(ObsGroup):
+        depth_scan = ObsTerm(
+            func=mdp.mid360_grid_depth_image,
+            params={
+                "sensor_cfg": SceneEntityCfg("head_mid360_scanner"),
+                "width": 180,
+                "height": 32,
+                "min_range_m": 0.06,
+                "max_range_m": 10.0,
+                "log_k": 0.0,
+                "dropout_prob": 0.0,
+                "fill_invalid": True,
+            },
+            scale=1.0,
+            clip=(0.0, 10.0),
+        )
+        depth_image_age = ObsTerm(
+            func=mdp.depth_image_age,
+            params={"sensor_cfg": SceneEntityCfg("head_mid360_scanner"), "max_age": 5},
+            scale=5.0,
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+            self.history_length = 1
+
+    return Mid360DepthRaw()

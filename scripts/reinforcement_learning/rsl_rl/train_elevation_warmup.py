@@ -43,6 +43,15 @@ parser.add_argument("--lr_min", type=float, default=1e-5, help="Minimum learning
 parser.add_argument("--no_cosine", action="store_true", default=False, help="Disable cosine LR decay.")
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment.")
 parser.add_argument("--freeze_checkpoint", type=str, default=FREEZE_CHECKPOINT, help="Frozen GRU policy checkpoint.")
+parser.add_argument(
+    "--gravity_slice",
+    type=int,
+    nargs=2,
+    default=[8, 11],
+    metavar=("START", "END"),
+    help="Indices of the projected-gravity triple inside one proprioceptive frame (GRU env: 8 11, "
+    "attention env: 6 9). The analytic gravity prior makes pitch/roll exact.",
+)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -127,7 +136,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     # Instantiate the three learnable front-end networks. The per-frame
     # proprioceptive dimension is inferred from the actual observation.
     proprio_dim = obs["proprioception_noised"].shape[-1]
-    pose_estimator = PoseEstimator(history_length=obs["proprioception_noised"].shape[1], proprio_dim=proprio_dim)
+    pose_estimator = PoseEstimator(
+        history_length=obs["proprioception_noised"].shape[1],
+        proprio_dim=proprio_dim,
+        gravity_slice=tuple(args_cli.gravity_slice),
+    )
     displacement_estimator = DisplacementEstimator(proprio_dim=proprio_dim)
     elevation_predictor = NeuralElevationPredictor(grid_size=30)
     ray_projection = RayProjection(grid_size=30, resolution=0.1)
@@ -177,27 +190,49 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         angle_gt = torch.stack([pitch, roll], dim=-1)
 
         # Displacement GT: consecutive world-frame base deltas.
+        #
+        # Frames in which an environment was reset (episode termination) contain a
+        # discontinuous teleport back to the spawn pose. Leaving them in the GT
+        # injects multi-metre deltas into a signal whose physical scale is a few
+        # centimetres per step, which previously blew the displacement loss up to
+        # ~20 (and corrupted the final checkpoint). Those samples are masked out.
         if prev_base_pos is None:
             delta_gt = torch.zeros(base_pos.shape[0], 4, device=device)
+            delta_valid = torch.zeros(base_pos.shape[0], dtype=torch.bool, device=device)
         else:
             dpos = base_pos - prev_base_pos
             dyaw = yaw - prev_yaw
+            # wrap heading difference into [-pi, pi]
+            dyaw = torch.atan2(torch.sin(dyaw), torch.cos(dyaw))
             delta_gt = torch.cat([dpos, dyaw.unsqueeze(-1)], dim=-1)
+            # ``dones`` marks environments that were reset on this step.
+            reset_mask = dones.to(torch.bool).reshape(-1)
+            delta_valid = (~reset_mask) & (delta_gt.abs().max(dim=-1).values < 0.5)
+            delta_gt = torch.where(delta_valid.unsqueeze(-1), delta_gt, torch.zeros_like(delta_gt))
         prev_base_pos = base_pos.clone()
         prev_yaw = yaw.clone()
 
         # Elevation GT over the FULL 30x30 prediction grid (wide-coverage scanner,
         # 3m x 3m @0.1). Supervising every cell removes the unconstrained outer ring.
+        #
+        # Sign convention (matches AME-2 ``z`` relative to the sensor and the
+        # deterministic ``RayProjection`` output): the value is the hit height
+        # *relative to the base frame*, i.e. NEGATIVE below the base
+        # (``hit_z - base_z``). Using the positive clearance instead forces the
+        # gated residual to learn a sign flip, which destroys the pass-through
+        # path and was a direct cause of stair edges being flattened.
         hs = scene.sensors["height_scanner_full"]
-        heights_m = hs.data.pos_w[:, 2].unsqueeze(1) - hs.data.ray_hits_w[..., 2]  # [B, 900]
+        heights_m = hs.data.ray_hits_w[..., 2] - hs.data.pos_w[:, 2].unsqueeze(1)  # [B, 900], z below base
         b = heights_m.shape[0]
-        gt = heights_m.reshape(b, 30, 30)  # [y, x], positive base clearance
+        gt = heights_m.clamp(-3.0, 2.0).reshape(b, 30, 30)  # [y, x], z relative to base
         mask = torch.isfinite(gt)
         gt = torch.where(mask, gt, torch.zeros_like(gt))
 
         # ---- supervised update ----
-        proprio = obs["proprioception_noised"]  # [B, 6, 45]
-        depth_flat = obs["mid360_depth"]  # [B, 5761]
+        proprio = obs["proprioception_noised"]  # [B, T, D]
+        # Metric (un-compressed) depth: the frozen policy keeps using the
+        # log-compressed ``mid360_depth``; the elevation front-end needs metres.
+        depth_flat = obs["mid360_depth_raw"]  # [B, 5761]
         depth_ranges, prev_proprio = None, None
         depth_ranges = depth_flat[:, : ray_projection.dir_base.shape[0]]
         prev_proprio = proprio[:, -2, :]
@@ -206,6 +241,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
             proprio, depth_ranges, prev_proprio,
             angle_gt, d_gt, delta_gt, gt, mask,
             hole_value=ray_projection.hole_value,
+            delta_mask=delta_valid,
         )
         for key, value in stats.items():
             loss_log.setdefault(key, []).append(value)

@@ -66,6 +66,7 @@ class StudentAttentionAME2(nn.Module):
         activation: str = "elu",
         init_noise_std: float = 1.0,
         noise_std_type: str = "scalar",
+        gravity_slice: tuple[int, int] | None = (6, 9),
         basic_obs_dims_list: list[int] | None = None,
         basic_obs_history_length: int = 3,
         **kwargs,
@@ -117,8 +118,13 @@ class StudentAttentionAME2(nn.Module):
         # ------------------------------------------------------------------
         # geometric elevation front-end
         # ------------------------------------------------------------------
+        # Gravity lives at [6:9] in the 45-d attention observation
+        # (velocity_commands, imu_ang_vel, projected_gravity, ...).
         self.pose_estimator = PoseEstimator(
-            history_length=history_length, proprio_dim=proprio_dim, activation=activation
+            history_length=history_length,
+            proprio_dim=proprio_dim,
+            activation=activation,
+            gravity_slice=gravity_slice,
         )
         self.ray_projection = RayProjection(
             grid_size=grid_size,
