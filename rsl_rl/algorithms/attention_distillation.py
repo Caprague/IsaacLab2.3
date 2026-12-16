@@ -45,6 +45,9 @@ class AttentionDistillation:
         loss_type: str = "mse",
         optimizer: str = "adam",
         elevation_mse_weight: float = 0.05,
+        elevation_l1_weight: float = 1.0,
+        elevation_grad_weight: float = 0.5,
+        elev_full_group: str = "elev_full",
         critic_scan_group: str = "mapScansCritic",
         device: str = "cpu",
         **kwargs,
@@ -70,6 +73,9 @@ class AttentionDistillation:
         self.state_align_weight = state_align_weight
         self.embed_distill_weight = embed_distill_weight
         self.elevation_mse_weight = elevation_mse_weight
+        self.elevation_l1_weight = elevation_l1_weight
+        self.elevation_grad_weight = elevation_grad_weight
+        self.elev_full_group = elev_full_group
         self.critic_scan_group = critic_scan_group
 
         loss_fns = {"mse": nn.functional.mse_loss, "huber": nn.functional.huber_loss}
@@ -93,27 +99,17 @@ class AttentionDistillation:
         self.optimizer = resolve_optimizer(optimizer)(student_parameters, lr=learning_rate)
 
     def _elevation_gt(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build the 30x30 elevation GT and validity mask from the critic scan.
+        """Build the full 30x30 elevation GT and validity mask.
 
-        The critic height scan is a 17x11 grid flattened to 187 values with the
-        order y-outer/x-inner. It is denormalized back to metres and placed into
-        the rows 10:21 / cols 7:24 of a 30x30 grid.
+        Uses the wide-coverage height scan (3m x 3m -> 30x30, cell-aligned with the
+        prediction grid) so every predicted cell is supervised, removing the
+        unconstrained outer ring. Scan values are positive base clearance (metres).
         """
-        scan = obs[self.critic_scan_group]  # [B, 187]
+        scan = obs[self.elev_full_group]  # [B, 900]
         b = scan.shape[0]
-        scan_m = scan / _HEIGHT_SCAN_SCALE
-        finite = torch.isfinite(scan_m) & (scan_m > -1.4)  # -1.5 clip leaves -1.5 for misses
-        gt = torch.full(
-            (b, _GRID_SIZE, _GRID_SIZE),
-            -3.0,
-            device=scan.device,
-            dtype=scan.dtype,
-        )
-        mask = torch.zeros((b, _GRID_SIZE, _GRID_SIZE), dtype=torch.bool, device=scan.device)
-        window = scan_m.reshape(b, 11, 17)
-        wmask = finite.reshape(b, 11, 17)
-        gt[:, _CROP_Y0:_CROP_Y1, _CROP_X0:_CROP_X1] = window
-        mask[:, _CROP_Y0:_CROP_Y1, _CROP_X0:_CROP_X1] = wmask
+        gt = scan.reshape(b, _GRID_SIZE, _GRID_SIZE)  # [y, x]
+        mask = torch.isfinite(gt)
+        gt = torch.where(mask, gt, torch.zeros_like(gt))
         return gt, mask
 
     def init_storage(
@@ -245,15 +241,22 @@ class AttentionDistillation:
             student_state_embedding = self.policy.get_student_state_embedding(obs_batch)
             state_align_loss = self.loss_fn(student_state_embedding, teacher_state_embedding)
 
-            # Masked elevation completion on the observed teacher cells only.
+            # Full-grid elevation completion + L1 / gradient sharpening (step edges).
             student_elevation = self.policy.get_student_elevation(obs_batch)  # [B, 30, 30]
             elevation_gt, elevation_mask = self._elevation_gt(obs_batch)
+            zero = torch.zeros((), device=self.device)
             if elevation_mask.any():
-                elevation_loss = self.loss_fn(
-                    student_elevation[elevation_mask], elevation_gt[elevation_mask]
-                )
+                elev_mse = self.loss_fn(student_elevation[elevation_mask], elevation_gt[elevation_mask])
+                elev_l1 = (student_elevation - elevation_gt).abs()[elevation_mask].mean()
             else:
-                elevation_loss = torch.zeros((), device=self.device)
+                elev_mse = zero
+                elev_l1 = zero
+            mdx = elevation_mask[..., 1:] & elevation_mask[..., :-1]
+            mdy = elevation_mask[:, 1:, :] & elevation_mask[:, :-1, :]
+            gx = ((student_elevation[..., 1:] - student_elevation[..., :-1]) - (elevation_gt[..., 1:] - elevation_gt[..., :-1])).abs()
+            gy = ((student_elevation[:, 1:, :] - student_elevation[:, :-1, :]) - (elevation_gt[:, 1:, :] - elevation_gt[:, :-1, :])).abs()
+            elev_grad = (gx[mdx].mean() if mdx.any() else zero) + (gy[mdy].mean() if mdy.any() else zero)
+            elevation_loss = elev_mse + self.elevation_l1_weight * elev_l1 + self.elevation_grad_weight * elev_grad
 
             loss = (
                 surrogate_loss

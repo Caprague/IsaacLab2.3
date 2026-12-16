@@ -403,12 +403,25 @@ class Mid360ObservationsCfg:
             self.concatenate_terms = True
             self.history_length = 1
 
+    @configclass
+    class ElevFull(ObsGroup):
+        height_scan_full = ObsTerm(
+            func=mdp.height_scan,
+            params={"sensor_cfg": SceneEntityCfg("height_scanner_full"), "offset": 0.0},
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+            self.history_length = 1
+
     proprioception: Proprioception = Proprioception()
     mapScans: MapScans = MapScans()
     mapScansCritic: MapScansCritic = MapScansCritic()
     privileged: Privileged = Privileged()
     proprioception_noised: ProprioceptionNoised | None = None
     mid360_depth: Mid360Depth | None = None
+    elev_full: ElevFull | None = None
 
 
 @configclass
@@ -888,6 +901,18 @@ class Go2AttentionMid360EnvCfg(ManagerBasedRLEnvCfg):
             data_collection=False,
             data_save_path=None,
         )
+        # Wide-coverage elevation GT (3m x 3m -> 30x30, cell-aligned) for full-grid
+        # supervision of the completion network during joint distillation.
+        self.scene.height_scanner_full = RayCasterCfg(
+            prim_path="{ENV_REGEX_NS}/Robot/base",
+            offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 20.0)),
+            max_distance=100.0,
+            ray_alignment="yaw",
+            pattern_cfg=patterns.GridPatternCfg(resolution=0.1, size=(2.9, 2.9)),
+            debug_vis=False,
+            mesh_prim_paths=["/World/ground"],
+        )
+        self.observations.elev_full = Mid360ObservationsCfg.ElevFull()
 
 
 @configclass
