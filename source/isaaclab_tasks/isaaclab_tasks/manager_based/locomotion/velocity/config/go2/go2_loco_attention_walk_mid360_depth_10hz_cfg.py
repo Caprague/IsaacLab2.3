@@ -378,12 +378,14 @@ class Mid360ObservationsCfg:
     @configclass
     class Mid360Depth(ObsGroup):
         # NOTE (2026-12-16): the geometric elevation front-end consumes this term
-        # directly as ray lengths in metres, so it must NOT be log-compressed or
-        # amplitude-clipped. The previous ``log_k=10, scale=2, clip=(0, 2.5)``
-        # combination saturated every return beyond ~0.41 m to a constant, which
-        # destroyed the geometry the elevation network is supposed to invert.
-        # The teacher (``ActorCriticAttention``) never sees this group, so only the
-        # student contract changes.
+        # directly as ray lengths in metres, so it must NOT be log-compressed.
+        # Previously it was ``log_k=10, max_range_m=2.5, scale=2``, i.e. the value
+        # ``2 * log(1+10r)/log(1+25) * 2.5``: a 0.40 m return arrives as ~2.47, so
+        # the projected endpoints were pushed several times too far away (measured
+        # geometric error 1.18 m) and everything beyond 2.5 m was zeroed.
+        # The teacher (``ActorCriticAttention``) never sees this group and the
+        # critic/teacher groups do not contain depth, so only the student contract
+        # changes here.
         depth_scan = ObsTerm(
             func=mdp.mid360_grid_depth_image,
             params={

@@ -485,7 +485,7 @@ $$L_3 = L_{\text{PPO}} + \lambda_{\text{act}} L_{\text{action}} + \lambda_{\text
 
 | # | 问题 | 修复 |
 |---|------|------|
-| 1 | `mid360_depth` 观测 `log_k=10, scale=2, clip=(0,2.5)` 使 **r > 0.41 m 的回波全部饱和成常数**，几何不可逆 | 高程管线改用米制 `mid360_depth_raw`（`log_k=0, scale=1`）；Attention 环境直接把 `Mid360Depth` 改成米制 |
+| 1 | `mid360_depth` 存的是 `2·log(1+10r)/log(26)·2.5`（**对数压缩 + ×2**，r=0.4 m 读作 2.47），高程前端当米制用 → 纯投影误差 1.18 m；另有 `max_range_m=2.5` 外回波置 0 | 高程管线改用米制 `mid360_depth_raw`（`log_k=0, max_range_m=10, scale=1`），与冻结策略的压缩项并存；Attention 环境（teacher/critic 不含深度）直接把 `Mid360Depth` 改米制 |
 | 2 | 只监督中心 17×11（187/900 cell） | `height_scanner_full` 3 m×3 m @0.1 → 30×30 全网格监督（预热 + stage4） |
 | 3 | GT 用正离地高度，与网格 z 符号相反，破坏 gated 透传 | GT 统一为 `hit_z − base_z`（负值） |
 | 4 | PoseEstimator 时间平均 + 全靠学习，0.05 rad 卡死 | 因果 Conv + 重力解析先验（0.024 rad） |

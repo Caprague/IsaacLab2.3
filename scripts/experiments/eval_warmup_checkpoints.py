@@ -205,7 +205,8 @@ def main(env_cfg, agent_cfg: RslRlBaseRunnerCfg):
             mask[:, 10:21, 7:24] = finite
 
             proprio = obs["proprioception_noised"]
-            depth_ranges = obs["mid360_depth"][:, : ray_projection.dir_base.shape[0]]
+            depth_key = "mid360_depth_raw" if "mid360_depth_raw" in obs else "mid360_depth"
+            depth_ranges = obs[depth_key][:, : ray_projection.dir_base.shape[0]]
             prop_latest = proprio[:, -1]
             prop_prev = proprio[:, -2]
 

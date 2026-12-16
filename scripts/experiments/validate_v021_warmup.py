@@ -103,7 +103,9 @@ def main(env_cfg, agent_cfg: RslRlBaseRunnerCfg):
             max_gt = max(max_gt, heights_m[finite].max().item())
             min_gt = min(min_gt, heights_m[finite].min().item())
 
-        depth_flat = obs["mid360_depth"]
+        # metric (un-compressed) depth when the env provides it; the frozen policy
+        # keeps using the log-compressed "mid360_depth"
+        depth_flat = obs["mid360_depth_raw"] if "mid360_depth_raw" in obs else obs["mid360_depth"]
         n_rays = projection.dir_base.shape[0]
         depth_ranges = depth_flat[:, :n_rays]
 

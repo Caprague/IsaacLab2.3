@@ -49,11 +49,15 @@ class Go2ElevationWarmupEnvCfg(Go2LocomotionSkillEnvCfg_Stage3Student):
         # Raw metric depth for the elevation front-end.
         #
         # The inherited ``mid360_depth`` group belongs to the frozen GRU policy and
-        # applies ``log_k=10`` compression plus ``scale=2, clip=(0, 2.5)``. That
-        # combination saturates every return beyond ~0.41 m to a constant, so it
-        # cannot be inverted back to geometry. The elevation pipeline therefore
-        # reads this un-compressed copy (metres, ``log_k=0``) while the frozen
-        # policy keeps consuming the original term untouched.
+        # stores ``2 * log(1+10r) / log(1+25) * 2.5`` (log-range compression then a
+        # x2 scaling). That is a perfectly good *policy feature*, but the elevation
+        # front-end feeds it into ``RayProjection`` as if it were metres, so the
+        # ray endpoints land several times too far away (0.4 m reads as ~2.47).
+        # Two further losses come on top: returns beyond ``max_range_m=2.5`` are
+        # zeroed, and ``fill_invalid`` interpolates neighbours in the compressed
+        # domain. De-compressing analytically is therefore both fragile and lossy.
+        # The elevation pipeline reads this un-compressed copy (metres, ``log_k=0``)
+        # while the frozen policy keeps consuming the original term untouched.
         self.observations.mid360_depth_raw = _make_raw_depth_group()
 
 
