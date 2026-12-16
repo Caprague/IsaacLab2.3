@@ -298,13 +298,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
             elev_in = torch.stack([local_elev.clamp(-3.0, 3.0), valid], dim=1)
             pred, _ = elev_net(elev_in)  # [1,30,30]
 
-            # elevation error vs privileged height scan (both relative to base)
-            hs = scene.sensors["height_scanner"]
-            height_m = hs.data.pos_w[:, 2:3] - hs.data.ray_hits_w[..., 2]  # [1,187]
-            gt17 = height_m.reshape(-1, 11, 17)
-            mask = torch.isfinite(gt17)
-            pred_crop = pred[:, 10:21, 7:24]  # -> [1,11,17]
-            err = (pred_crop - gt17).abs()
+            # elevation error over the FULL 30x30 grid vs wide-coverage height scan
+            hs = scene.sensors["height_scanner_full"]
+            height_m = hs.data.pos_w[:, 2:3] - hs.data.ray_hits_w[..., 2]  # [1,900]
+            gt30 = height_m.reshape(-1, 30, 30)  # positive base clearance
+            mask = torch.isfinite(gt30)
+            err = (pred - gt30).abs()
             mae = err[mask].mean().item() if mask.any() else float("nan")
             steps_hist.append(step)
             mae_hist.append(mae)

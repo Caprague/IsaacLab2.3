@@ -186,16 +186,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         prev_base_pos = base_pos.clone()
         prev_yaw = yaw.clone()
 
-        # Elevation GT from the privileged height scanner (raw metres).
-        hs = scene.sensors["height_scanner"]
-        heights_m = hs.data.pos_w[:, 2].unsqueeze(1) - hs.data.ray_hits_w[..., 2]  # [B, 187]
+        # Elevation GT over the FULL 30x30 prediction grid (wide-coverage scanner,
+        # 3m x 3m @0.1). Supervising every cell removes the unconstrained outer ring.
+        hs = scene.sensors["height_scanner_full"]
+        heights_m = hs.data.pos_w[:, 2].unsqueeze(1) - hs.data.ray_hits_w[..., 2]  # [B, 900]
         b = heights_m.shape[0]
-        gt = torch.full((b, 30, 30), -3.0, device=device)
-        mask = torch.zeros((b, 30, 30), dtype=torch.bool, device=device)
-        window = heights_m.reshape(b, 11, 17)
-        finite = torch.isfinite(window)
-        gt[:, 10:21, 7:24] = window
-        mask[:, 10:21, 7:24] = finite
+        gt = heights_m.reshape(b, 30, 30)  # [y, x], positive base clearance
+        mask = torch.isfinite(gt)
+        gt = torch.where(mask, gt, torch.zeros_like(gt))
 
         # ---- supervised update ----
         proprio = obs["proprioception_noised"]  # [B, 6, 45]

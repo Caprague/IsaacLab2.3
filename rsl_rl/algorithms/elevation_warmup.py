@@ -35,6 +35,8 @@ class ElevationWarmup:
         max_grad_norm: float = 1.0,
         device: str = "cpu",
         beta_nll: float = 0.5,
+        elevation_l1_weight: float = 1.0,
+        elevation_grad_weight: float = 0.5,
     ) -> None:
         self.device = device
         self.pose_estimator = pose_estimator.to(device)
@@ -43,6 +45,8 @@ class ElevationWarmup:
         self.ray_projection = ray_projection.to(device)
         self.max_grad_norm = max_grad_norm
         self.beta_nll = beta_nll
+        self.elevation_l1_weight = elevation_l1_weight
+        self.elevation_grad_weight = elevation_grad_weight
         self.base_lr = learning_rate
         self.lr_min = lr_min
 
@@ -129,10 +133,28 @@ class ElevationWarmup:
         weighted_nll = nll * var.detach() ** beta
         if elevation_mask.any():
             elev_loss = weighted_nll[elevation_mask].mean()
+            # L1 sharpening term: keeps step edges crisp vs. MSE smoothing.
+            elev_l1 = (elevation - elevation_gt).abs()[elevation_mask].mean()
         else:
             elev_loss = torch.zeros((), device=self.device)
+            elev_l1 = torch.zeros((), device=self.device)
 
-        loss = pose_loss + disp_loss + elev_loss
+        # Gradient-preservation term: penalise mismatch of horizontal gradients so
+        # discrete stair edges are not regressed into ramps.
+        mdx = elevation_mask[..., 1:] & elevation_mask[..., :-1]
+        mdy = elevation_mask[:, 1:, :] & elevation_mask[:, :-1, :]
+        gx = ((elevation[..., 1:] - elevation[..., :-1]) - (elevation_gt[..., 1:] - elevation_gt[..., :-1])).abs()
+        gy = ((elevation[:, 1:, :] - elevation[:, :-1, :]) - (elevation_gt[:, 1:, :] - elevation_gt[:, :-1, :])).abs()
+        grad_loss = gx[mdx].mean() if mdx.any() else torch.zeros((), device=self.device)
+        grad_loss = grad_loss + (gy[mdy].mean() if mdy.any() else torch.zeros((), device=self.device))
+
+        loss = (
+            pose_loss
+            + disp_loss
+            + elev_loss
+            + self.elevation_l1_weight * elev_l1
+            + self.elevation_grad_weight * grad_loss
+        )
 
         # Safety net: if any loss term is non-finite, skip the step so a bad
         # gradient never reaches the shared clip_grad_norm_/optimizer and
