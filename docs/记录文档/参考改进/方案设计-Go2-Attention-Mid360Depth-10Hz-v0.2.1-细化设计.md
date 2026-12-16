@@ -506,6 +506,11 @@ $$L_3 = L_{\text{PPO}} + \lambda_{\text{act}} L_{\text{action}} + \lambda_{\text
 
 > 结构变更后 v1~v3 的 `warmup_*.pt` 不再兼容，stage4 必须用 v4 预热权重。
 
+> **深度观测双流（决策 2026-12-16）**：`mid360_depth` 保留为 GRU 策略特征（`2·log(1+10r)/log(26)·2.5`，
+> 仅预热阶段的冻结策略使用）；几何链路一律使用米制 `mid360_depth_raw`（`log_k=0, max_range_m=10,
+> scale=1, clip=(0,10)`，5761 维）。联合蒸馏环境将删除原压缩项并把组名统一为 `mid360_depth_raw`，
+> 教师/critic 组不含深度，故不影响 stage3 教师 checkpoint。
+
 ### 9.5 遗留项
 
 - **RolloutStorage float32 全量观测**是训练服务器 OOM 的最大隐患（4096 envs 约 5.6GB），
