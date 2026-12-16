@@ -376,16 +376,59 @@ class StudentAttentionAME2(nn.Module):
         ``path`` points to a warm-up checkpoint written by
         ``train_elevation_warmup.py`` whose top-level keys match the module
         attribute names below. The teacher and actor weights are untouched.
+
+        The warm-up runs in the GRU environment whose per-frame proprioception is
+        47-d (includes a 2-d gait ``phase``), whereas this Attention environment
+        is 45-d. The ``phase`` lives in the leading columns, so the warm-up
+        weights are truncated to the trailing ``target_prop`` columns per frame
+        to match. Only the proprio-consuming input layers need this remap; the
+        elevation predictor and ray projection are dimension-agnostic.
         """
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        target_prop = self.proprio_dim
+
+        # --- PoseEstimator: temporal_conv.weight is [out, in_channels, kernel] ---
+        if "pose_estimator" in checkpoint:
+            sd = dict(checkpoint["pose_estimator"])
+            for key, weight in list(sd.items()):
+                if weight.dim() == 3 and key.endswith("temporal_conv.weight") and weight.shape[1] != target_prop:
+                    src = weight.shape[1]
+                    if src > target_prop:
+                        sd[key] = weight[:, src - target_prop :, :].contiguous()
+                        print(f"[warmup] pose_estimator {key}: {src} -> {target_prop} (drop {src - target_prop} leading)")
+                    else:
+                        raise ValueError(f"warm-up proprio dim {src} < target {target_prop}")
+            self.pose_estimator.load_state_dict(sd, strict=strict)
+            print(f"[INFO] Loaded pose_estimator (prop {target_prop}) from: {path}")
+
+        # --- DisplacementEstimator: MLP first linear is [out, 2 * per_frame] ---
+        if "displacement_estimator" in checkpoint:
+            sd = dict(checkpoint["displacement_estimator"])
+            dst_in = 2 * target_prop
+            first_key = "mlp.0.weight"
+            if first_key in sd and sd[first_key].shape[1] != dst_in:
+                weight = sd[first_key]  # [out, 2*src_frame]
+                src_in = weight.shape[1]
+                if src_in % 2 != 0 or dst_in % 2 != 0:
+                    raise ValueError(f"unexpected displacement input dims {src_in}/{dst_in}")
+                src_frame = src_in // 2
+                skip = src_frame - target_prop
+                if skip < 0:
+                    raise ValueError(f"warm-up per-frame {src_frame} < target {target_prop}")
+                block0 = weight[:, skip:src_frame]
+                block1 = weight[:, src_frame + skip : 2 * src_frame]
+                sd[first_key] = torch.cat([block0, block1], dim=1).contiguous()
+                print(f"[warmup] displacement_estimator {first_key}: {src_in} -> {dst_in} (per-frame {src_frame} -> {target_prop})")
+            self.displacement_estimator.load_state_dict(sd, strict=strict)
+            print(f"[INFO] Loaded displacement_estimator (2x{target_prop}) from: {path}")
+
+        # --- ElevationPredictor / RayProjection: dimension-agnostic ---
         for name, module in (
-            ("pose_estimator", self.pose_estimator),
-            ("displacement_estimator", self.displacement_estimator),
             ("elevation_predictor", self.elevation_predictor),
             ("ray_projection", self.ray_projection),
         ):
             if name in checkpoint:
-                module.load_state_dict(checkpoint[name], strict=strict)
+                module.load_state_dict(checkpoint[name], strict=False)
                 print(f"[INFO] Loaded {name} from warm-up checkpoint: {path}")
             else:
                 print(f"[WARNING] Warm-up checkpoint missing '{name}', skipped.")
