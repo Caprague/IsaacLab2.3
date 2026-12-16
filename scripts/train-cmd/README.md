@@ -63,9 +63,22 @@ TAG=a100_80g NUM_ENVS=16384 TB_PORT=6007 \
   bash scripts/train-cmd/Go2-Attention-Mid360Depth-10Hz/GPUFree_4090_24g/run_stage4_student.sh
 ```
 
-## 公共行为
+## 启动脚本规范（所有管线脚本必须遵守）
 
-- 项目根：优先 `$ISAACLAB_PATH`，否则自脚本目录向上查找 `isaaclab.sh`，再否则 `$PWD`。
-- 训练终端固定 **tmux 单 window 三 pane**：左（训练）/ 右上（`watch -n 1 nvidia-smi`）/ 右下（`tensorboard --logdir <root>/logs/rsl_rl`）。
-- pane 命令分发用 `pane_id`（`%N`），兼容 tmux 的 pane/window base-index 差异（云 0 基 / 本机 1 基）。
-- `DRY_RUN=1` 只打印识别到的路径，不启动训练、不开 tmux。
+**1) 仅 tmux 支持**
+- 训练终端固定为 tmux，**不提供**前台直跑 / `nohup` / `&` 后台等其它运行模式。
+- 所有脚本统一在 tmux 会话中启动训练；会话名带 `<管线>_<服务器TAG>_<环境数>_<时间戳>` 便于区分。
+
+**2) 分屏规则（默认布局）**
+- 单 window、三 pane：
+  - **左半 pane**：训练启动命令；
+  - **右上 pane**：`watch -n 1 nvidia-smi`；
+  - **右下 pane**：`tensorboard --logdir <root>/logs/rsl_rl --bind_all --reload_interval 5`。
+- 分割顺序固定：先 `split-window -h`（左右），再对右侧 pane 做 `split-window -v`（右下）。
+- 命令分发**必须用 `pane_id`（`%N`），禁止使用 pane/window 编号**——以兼容云服务器(0 基)与本机(1 基)的 `base-index` 差异。
+
+**3) 支持 dry run 测试**
+- `DRY_RUN=1` 只打印识别到的项目根 / checkpoint / 环境数 / 设备等关键信息，**不启动训练、不创建 tmux、不占 GPU**。
+- 新脚本接入、路径或服务器变更后，必须先 `DRY_RUN=1` 校验通过，再正式启动。
+
+> 补充公共约定：项目根优先 `$ISAACLAB_PATH`，否则自脚本目录向上查找 `isaaclab.sh`，再否则 `$PWD`；`ISAACSIM_PATH` / `ISAACLAB_PATH` 必须导出。
