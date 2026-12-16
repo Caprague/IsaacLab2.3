@@ -376,7 +376,7 @@ class Mid360ObservationsCfg:
             self.flatten_history_dim = False
 
     @configclass
-    class Mid360Depth(ObsGroup):
+    class Mid360DepthRaw(ObsGroup):
         # NOTE (2026-12-16): the geometric elevation front-end consumes this term
         # directly as ray lengths in metres, so it must NOT be log-compressed.
         # Previously it was ``log_k=10, max_range_m=2.5, scale=2``, i.e. the value
@@ -429,7 +429,7 @@ class Mid360ObservationsCfg:
     mapScansCritic: MapScansCritic = MapScansCritic()
     privileged: Privileged = Privileged()
     proprioception_noised: ProprioceptionNoised | None = None
-    mid360_depth: Mid360Depth | None = None
+    mid360_depth_raw: Mid360DepthRaw | None = None
     elev_full: ElevFull | None = None
 
 
@@ -859,7 +859,7 @@ class Go2AttentionMid360EnvCfg(ManagerBasedRLEnvCfg):
         self._apply_omni_commands()
         self._apply_stage23_events(enable_push_jump=False)
         self.observations.proprioception_noised = Mid360ObservationsCfg.ProprioceptionNoised()
-        self.observations.mid360_depth = Mid360ObservationsCfg.Mid360Depth()
+        self.observations.mid360_depth_raw = Mid360ObservationsCfg.Mid360DepthRaw()
         self.scene.head_mid360_scanner = RayCasterLidarCfg(
             prim_path="{ENV_REGEX_NS}/Robot/base",
             offset=RayCasterLidarCfg.OffsetCfg(pos=(0.3002, 0.0, -0.0816), rot=(0.0, 0.99134, 0.0, 0.13132)),

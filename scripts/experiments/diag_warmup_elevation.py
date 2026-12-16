@@ -59,6 +59,13 @@ parser.add_argument("--control_stride", type=int, default=5, help="Control steps
 parser.add_argument("--warmup_checkpoint", type=str, default=None)
 parser.add_argument("--freeze_checkpoint", type=str, default=None)
 parser.add_argument("--out_dir", type=str, default=None)
+parser.add_argument(
+    "--memory_oracle_disp",
+    action="store_true",
+    default=False,
+    help="Diagnostic only: warp the persistent grid with simulator ground-truth increments "
+    "instead of the displacement estimator, to separate fusion logic from estimator error.",
+)
 parser.add_argument("--seed", type=int, default=1234, help="Env seed (keeps terrain/init comparable across runs).")
 parser.add_argument("--grid_size", type=int, default=30)
 parser.add_argument("--resolution", type=float, default=0.1)
@@ -89,8 +96,10 @@ from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 from rsl_rl.networks import (  # noqa: E402
     DisplacementEstimator,
     NeuralElevationPredictor,
+    PersistentElevationGrid,
     PoseEstimator,
     RayProjection,
+    build_elevation_input,
 )
 from rsl_rl.runners import DistillationRunner  # noqa: E402
 
@@ -112,6 +121,12 @@ def _latest(pattern_dir: str, prefix: str) -> str | None:
         return None
     cks.sort(key=lambda p: int(os.path.basename(p).split("_")[-1].split(".")[0]))
     return cks[-1]
+
+
+def _yaw_w(q: torch.Tensor) -> torch.Tensor:
+    """World yaw from a (w, x, y, z) quaternion batch."""
+    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    return torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
 def _grad_stats(pred: torch.Tensor, gt: torch.Tensor, mask: torch.Tensor) -> dict[str, float]:
@@ -195,8 +210,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         history_length=hist_len, proprio_dim=proprio_dim, gravity_slice=tuple(args_cli.gravity_slice)
     ).to(device)
     disp_est = DisplacementEstimator(proprio_dim=proprio_dim).to(device)
-    elev_net = NeuralElevationPredictor(grid_size=args_cli.grid_size).to(device)
+    elev_net = NeuralElevationPredictor(grid_size=args_cli.grid_size, in_channels=4).to(device)
     ray_proj = RayProjection(grid_size=args_cli.grid_size, resolution=args_cli.resolution).to(device)
+    grid_mem = PersistentElevationGrid(
+        batch_size=args_cli.num_envs, grid_size=args_cli.grid_size, resolution=args_cli.resolution, device=device
+    )
     pose_est.load_state_dict(ck["pose_estimator"])
     disp_est.load_state_dict(ck["displacement_estimator"])
     elev_net.load_state_dict(ck["elevation_predictor"])
@@ -233,6 +251,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         flush=True,
     )
 
+    psi_est = torch.zeros(args_cli.num_envs, device=device)
+    prev_base_pos = None
+    prev_yaw = None
+    prev_robot_pos = None
     records: list[dict[str, float]] = []
     gt_clean_all: list[torch.Tensor] = []
 
@@ -246,9 +268,31 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
             depth = obs[_depth_key(obs)][:, : ray_proj.dir_base.shape[0]]
 
             angle, d_pred = pose_est(obs["proprioception_noised"])
+            disp = disp_est(obs["proprioception_noised"][:, -1], obs["proprioception_noised"][:, -2])
+            yaw_now = _yaw_w(robot.data.root_quat_w)
+            pos_now = robot.data.root_pos_w
+            if args_cli.memory_oracle_disp:
+                # ORACLE diagnostic: same fusion code path, but warped with ground truth.
+                if prev_robot_pos is None:
+                    warp_disp = torch.zeros(robot.data.root_pos_w.shape[0], 4, device=device)
+                else:
+                    dyaw_gt = yaw_now - prev_yaw
+                    dyaw_gt = torch.atan2(torch.sin(dyaw_gt), torch.cos(dyaw_gt))
+                    warp_disp = torch.cat([pos_now - prev_robot_pos, dyaw_gt.unsqueeze(-1)], dim=-1)
+                psi_est = psi_est + warp_disp[:, 3]
+            else:
+                warp_disp = disp
+                psi_est = psi_est + disp[:, 3]  # dead reckoning from the estimator only
+            prev_robot_pos = pos_now.clone()
+            prev_yaw = yaw_now.clone()
+            grid_mem.accumulate_world(
+                warp_disp[:, 0], warp_disp[:, 1], warp_disp[:, 3], dz_w=warp_disp[:, 2]
+            )
+            prior_elev, prior_valid = grid_mem.prior_channels()
+
             local_elev = ray_proj(depth, angle[:, 0], angle[:, 1], d_pred)
             valid = (local_elev > ray_proj.hole_value + 1e-6).float()
-            elev_in = torch.stack([local_elev.clamp(-3.0, 3.0), valid], dim=1)
+            elev_in = build_elevation_input(local_elev, valid, prior_elev, prior_valid)
             pred, log_var = elev_net(elev_in)
             gate = gate_store["gate"].squeeze(1)
 
@@ -276,6 +320,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
             peri[centre] = False
             if peri.any():
                 rec["mae_periphery"] = float(err[peri].mean())
+
+            # fused (memory) map readout for comparison with the single-frame output
+            fused_readout = grid_mem.fuse(pred.detach(), log_var.detach(), psi_est, valid=valid)
+            fused_s = fused_readout.squeeze(1)
+            fused_valid = fused_s > (grid_mem.hole_value + 0.5)
+            rec["prior_valid_frac"] = float((prior_valid > 0.5).float().mean())
+            rec["fused_coverage"] = float(fused_valid.float().mean())
+            # Fair A/B: compare on exactly the cells the fused map covers, so the
+            # hole sentinel (-3) never enters the error average.
+            both = mask & fused_valid
+            if both.any():
+                rec["mae_fused"] = float((fused_s - gt30)[both].abs().mean())
+                rec["mae_single_same"] = float((pred - gt30)[both].abs().mean())
+                rec["fused_gain"] = rec["mae_single_same"] - rec["mae_fused"]
 
             rec.update(_grad_stats(pred, gt30, mask))
             if obs_m.any():

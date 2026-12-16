@@ -27,6 +27,7 @@ from rsl_rl.networks import (
     NeuralElevationPredictor,
     PoseEstimator,
     RayProjection,
+    build_elevation_input,
 )
 
 
@@ -41,7 +42,7 @@ class StudentAttentionAME2(nn.Module):
         obs_groups: dict[str, list[str]],
         num_actions: int,
         *,
-        depth_obs_group: str = "mid360_depth",
+        depth_obs_group: str = "mid360_depth_raw",
         teacher_scan_group: str = "mapScans",
         proprio_obs_group: str = "proprioception_noised",
         scan_size_x: int = 17,
@@ -132,8 +133,11 @@ class StudentAttentionAME2(nn.Module):
             width=depth_width,
             height=depth_height,
         )
+        # 4 input channels: current elevation, validity, persistent-grid prior
+        # elevation, persistent-grid prior validity. The prior channels are zero
+        # until ``self._grid`` has been primed (see :meth:`_memory_prior`).
         self.elevation_predictor = NeuralElevationPredictor(
-            in_channels=2, grid_size=grid_size, activation=activation
+            in_channels=4, grid_size=grid_size, activation=activation
         )
         self.displacement_estimator = DisplacementEstimator(
             proprio_dim=proprio_dim, activation=activation
@@ -247,7 +251,18 @@ class StudentAttentionAME2(nn.Module):
         local_elev = self.ray_projection(depth_flat, pitch, roll, d_lidar_base)  # [B, H, W]
 
         valid_mask = (local_elev > self.ray_projection.hole_value + 1e-6).float()
-        elev_in = torch.stack([local_elev.clamp(-3.0, 3.0), valid_mask], dim=1)
+        # Persistent-grid prior channels.
+        #
+        # The warm-up stage trains the completion head *with* the memory channels, so
+        # the architecture keeps them here for weights/interface compatibility. The
+        # stateful part (advancing the grid once per env step) is not wired into the
+        # PPO update path yet: the update replays minibatches out of order, so the
+        # per-step grid state would have to be stored in the rollout (3x11x17 per
+        # transition, ~110 MB at 2048 envs). Until that lands we feed the zero-fill,
+        # which the network reads as "no memory" - identical in act and update, so
+        # there is no train/deploy mismatch.
+        prior_elev, prior_valid = None, None
+        elev_in = build_elevation_input(local_elev, valid_mask, prior_elev, prior_valid)
         elevation, log_var = self.elevation_predictor(elev_in)  # [B, H, W] each
 
         # Crop the teacher-consistent 17x11 window (rows 10:21, cols 7:24).

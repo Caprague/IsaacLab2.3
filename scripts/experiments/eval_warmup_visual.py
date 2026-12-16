@@ -86,8 +86,10 @@ import matplotlib.pyplot as plt  # noqa: E402
 from rsl_rl.networks import (  # noqa: E402
     DisplacementEstimator,
     NeuralElevationPredictor,
+    PersistentElevationGrid,
     PoseEstimator,
     RayProjection,
+    build_elevation_input,
 )
 from rsl_rl.runners import DistillationRunner  # noqa: E402
 from isaaclab.envs import ManagerBasedRLEnvCfg  # noqa: E402
@@ -192,8 +194,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         history_length=hist_len, proprio_dim=proprio_dim, gravity_slice=tuple(args_cli.gravity_slice)
     ).to(device)
     disp_est = DisplacementEstimator(proprio_dim=proprio_dim).to(device)
-    elev_net = NeuralElevationPredictor(grid_size=30).to(device)
+    elev_net = NeuralElevationPredictor(grid_size=30, in_channels=4).to(device)
     ray_proj = RayProjection(grid_size=30, resolution=0.1).to(device)
+    grid_mem = PersistentElevationGrid(batch_size=args_cli.num_envs, grid_size=30, resolution=0.1, device=device)
     pose_est.load_state_dict(ck["pose_estimator"])
     disp_est.load_state_dict(ck["displacement_estimator"])
     elev_net.load_state_dict(ck["elevation_predictor"])
@@ -304,10 +307,19 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
 
             angle, d_pred = pose_est(proprio)
             pitch_pred, roll_pred = angle[:, 0], angle[:, 1]
+            # persistent grid: warp by the estimated world increment, expose prior
+            disp = disp_est(proprio[:, -1], proprio[:, -2])
+            grid_mem.accumulate_world(disp[:, 0], disp[:, 1], disp[:, 3], dz_w=disp[:, 2])
+            prior_elev, prior_valid = grid_mem.prior_channels()
+
             local_elev = ray_proj(depth, pitch_pred, roll_pred, d_pred)  # [1,30,30]
             valid = (local_elev > ray_proj.hole_value + 1e-6).float()
-            elev_in = torch.stack([local_elev.clamp(-3.0, 3.0), valid], dim=1)
-            pred, _ = elev_net(elev_in)  # [1,30,30]
+            elev_in = build_elevation_input(local_elev, valid, prior_elev, prior_valid)
+            pred, log_var = elev_net(elev_in)  # [1,30,30]
+            # Fuse only on fresh depth frames (age is the last obs component, scaled x5).
+            depth_age_eval = obs[_depth_key(obs)][:, ray_proj.dir_base.shape[0] :]
+            if bool((depth_age_eval.reshape(-1) < 0.5).min()):
+                grid_mem.fuse(pred.detach(), log_var.detach(), _quat_yaw(base_quat).reshape(-1), valid=valid)
 
             # elevation error over the FULL 30x30 grid vs wide-coverage height scan
             hs = scene.sensors["height_scanner_full"]

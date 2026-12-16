@@ -22,7 +22,7 @@ from .scan_encoder import ScanEncoder
 from .pose_estimator import PoseEstimator
 from .displacement_estimator import DisplacementEstimator
 from .ray_projection import RayProjection
-from .neural_elevation_predictor import NeuralElevationPredictor
+from .neural_elevation_predictor import NeuralElevationPredictor, build_elevation_input
 from .elevation_grid_memory import PersistentElevationGrid
 from .ame2_encoder_grid import AME2EncoderGrid
 
@@ -46,6 +46,7 @@ __all__ = [
     "DisplacementEstimator",
     "RayProjection",
     "NeuralElevationPredictor",
+    "build_elevation_input",
     "PersistentElevationGrid",
     "AME2EncoderGrid",
 ]

@@ -46,16 +46,46 @@ import torch.nn.functional as F
 from rsl_rl.utils import resolve_nn_activation
 
 
+def build_elevation_input(local_elev, valid, prior_elev=None, prior_valid=None) -> torch.Tensor:
+    """Assemble the U-Net input ``[B, 4, H, W]`` from the current frame and the memory prior.
+
+    Args:
+        local_elev: ``[B, H, W]`` ray-projected elevation (``z`` relative to base).
+        valid: ``[B, H, W]`` (or ``[B, 1, H, W]``) observation mask.
+        prior_elev: optional ``[B, 1, H, W]`` warped persistent-grid elevation.
+        prior_valid: optional ``[B, 1, H, W]`` warped persistent-grid validity.
+
+    Returns:
+        ``[B, 4, H, W]`` tensor ``(elev, valid, prior_elev, prior_valid)``. Missing
+        priors are zero-filled, which the network learns to read as "no memory".
+    """
+    current = local_elev.unsqueeze(1) if local_elev.ndim == 3 else local_elev
+    current = current.clamp(-3.0, 2.0)
+    mask = valid.unsqueeze(1) if valid.ndim == 3 else valid
+    if prior_elev is None:
+        zeros = torch.zeros_like(current)
+        return torch.cat([current, mask, zeros, zeros], dim=1)
+    return torch.cat([current, mask, prior_elev, prior_valid], dim=1)
+
+
 class NeuralElevationPredictor(nn.Module):
     """U-Net + validity-gated residual elevation completion.
 
-    Input  ``[B, 2, H, W]`` (elevation + validity mask) and outputs
-    ``pred [B, H, W]``, ``log_var [B, H, W]``.
+    Input channels (``in_channels=4``, the default)::
+
+        0: current-frame ray-projected elevation (``z`` relative to base, hole=-3)
+        1: current-frame validity mask (1 where a LiDAR return exists)
+        2: persistent-grid prior elevation, warped into the current base frame
+        3: persistent-grid prior validity mask
+
+    Channels 2-3 come from :class:`PersistentElevationGrid`; passing zeros is a
+    valid "no memory" input (warm-up before the first depth frame, and any stage
+    where the grid is disabled). Output ``pred [B, H, W]``, ``log_var [B, H, W]``.
     """
 
     def __init__(
         self,
-        in_channels: int = 2,
+        in_channels: int = 4,
         grid_size: int = 30,
         enc_channels: tuple[int, int, int] = (16, 32, 64),
         activation: str = "elu",
@@ -67,6 +97,8 @@ class NeuralElevationPredictor(nn.Module):
         super().__init__()
         if len(enc_channels) != 3:
             raise ValueError("enc_channels must contain exactly three channel counts")
+        if in_channels < 2:
+            raise ValueError("in_channels must be at least 2 (elevation + validity)")
         self.grid_size = int(grid_size)
         self.hole_value = float(hole_value)
         # Bounded log-variance prevents the NLL from collapsing to -inf (which

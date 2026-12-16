@@ -22,14 +22,14 @@ class UnitreeGo2LocoSkillDistillationRunnerCfg(RslRlAttentionDistillationRunnerC
     required_teacher_stage = "stage3"
 
     obs_groups = {
-        "policy": ["proprioception_noised", "mid360_depth"],
+        "policy": ["proprioception_noised", "mid360_depth_raw"],
         "critic": ["proprioception", "mapScansCritic", "privileged"],
         "teacher_basic": ["proprioception"],
         "teacher_scan": ["mapScans"],
     }
     policy = RslRlAttentionDistillationPolicyCfg(
         init_noise_std=1.0,
-        depth_obs_group="mid360_depth",
+        depth_obs_group="mid360_depth_raw",
         teacher_scan_group="mapScans",
         proprio_obs_group="proprioception_noised",
         scan_size_x=17,

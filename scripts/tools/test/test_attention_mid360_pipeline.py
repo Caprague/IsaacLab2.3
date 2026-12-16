@@ -21,7 +21,7 @@ def test_env_stage_classes_and_robot():
     assert "class Go2AttentionMid360EnvCfg_Stage3Teacher" in source
     assert "class Go2AttentionMid360EnvCfg_Stage4Student" in source
     assert "UNITREE_GO2_MID360_CFG.replace" in source
-    assert "mid360_depth" in source
+    assert "mid360_depth_raw" in source
     assert "mid360_grid_depth_image" in source
     assert "depth_image_age" in source
     assert "update_mesh_ids=False" in source
@@ -58,7 +58,7 @@ def test_teacher_and_student_agent_configs():
     assert "slot_top_k=8" in student
     assert "action_distill_weight=1.0" in student
     assert "state_align_weight=0.5" in student
-    assert "depth_obs_group=\"mid360_depth\"" in student
+    assert "depth_obs_group=\"mid360_depth_raw\"" in student
     assert "terrain_token_weight=1.0" in student
     assert "terrain_predictor_hidden_dim=128" in student
 

@@ -44,6 +44,18 @@ parser.add_argument("--no_cosine", action="store_true", default=False, help="Dis
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment.")
 parser.add_argument("--freeze_checkpoint", type=str, default=FREEZE_CHECKPOINT, help="Frozen GRU policy checkpoint.")
 parser.add_argument(
+    "--no_memory",
+    action="store_true",
+    default=False,
+    help="Disable the persistent elevation grid (memory-conditioned completion).",
+)
+parser.add_argument(
+    "--memory_l1_weight",
+    type=float,
+    default=0.25,
+    help="Weight of the memory-consistency term (current prediction vs warped fused map on hole cells).",
+)
+parser.add_argument(
     "--gravity_slice",
     type=int,
     nargs=2,
@@ -71,6 +83,7 @@ from rsl_rl.algorithms import ElevationWarmup  # noqa: E402
 from rsl_rl.networks import (  # noqa: E402
     DisplacementEstimator,
     NeuralElevationPredictor,
+    PersistentElevationGrid,
     PoseEstimator,
     RayProjection,
 )
@@ -142,8 +155,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         gravity_slice=tuple(args_cli.gravity_slice),
     )
     displacement_estimator = DisplacementEstimator(proprio_dim=proprio_dim)
-    elevation_predictor = NeuralElevationPredictor(grid_size=30)
+    elevation_predictor = NeuralElevationPredictor(grid_size=30, in_channels=4)
     ray_projection = RayProjection(grid_size=30, resolution=0.1)
+    # Persistent robot-centric elevation grid: previous predictions are warped by
+    # the estimated displacement and fed back as the U-Net's memory channels.
+    grid_memory = None
+    if not args_cli.no_memory:
+        grid_memory = PersistentElevationGrid(
+            batch_size=env.num_envs, grid_size=30, resolution=0.1, device=device
+        )
+
     trainer = ElevationWarmup(
         pose_estimator,
         displacement_estimator,
@@ -154,6 +175,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
         total_steps=args_cli.max_steps,
         cosine_schedule=not args_cli.no_cosine,
         device=device,
+        grid_memory=grid_memory,
+        memory_l1_weight=args_cli.memory_l1_weight,
     )
 
     lidar_offset = ray_projection.t_offset  # [3], lidar->base in the base frame
@@ -242,6 +265,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
             angle_gt, d_gt, delta_gt, gt, mask,
             hole_value=ray_projection.hole_value,
             delta_mask=delta_valid,
+            depth_age=depth_flat[:, ray_projection.dir_base.shape[0] :],
+            # NOTE: no simulator yaw is passed on purpose - the grid anchor heading is
+            # dead-reckoned from the displacement estimator's own dyaw prediction, so the
+            # map pipeline stays deployable without external odometry.
+            base_yaw=None,
+            reset_mask=dones,
         )
         for key, value in stats.items():
             loss_log.setdefault(key, []).append(value)

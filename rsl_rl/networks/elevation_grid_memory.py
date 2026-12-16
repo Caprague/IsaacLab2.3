@@ -9,6 +9,21 @@ The grid is stored in the horizontal base frame of the most recent depth update
 (origin = base position, x = base yaw). Between updates the accumulated world
 displacement keeps the grid aligned with the current base pose. Fusion follows
 the probabilistic winner-take-all scheme of the AME-2 lidar neural map.
+
+The grid is consumed in two ways:
+
+1. :meth:`prior_channels` returns ``[elev, valid]`` warped into the current base
+   frame, which the elevation U-Net receives as two *extra input channels*
+   (``in_channels=4``). This is what makes the network able to use previous
+   frames: where the current frame has no return the prior already carries the
+   geometry seen a moment ago, so the completion head no longer has to invent it
+   from neighbouring cells alone.
+2. :meth:`fused` / :meth:`warp_to_current` expose the map itself for monitoring
+   (fused elevation MAE vs the single-frame MAE).
+
+State updates run under ``no_grad`` (no BPTT through the map), but the fusion
+helper returns a *differentiable* readout so the current frame's prediction still
+receives gradient on the cells that were actually measured.
 """
 
 from __future__ import annotations
@@ -65,19 +80,31 @@ class PersistentElevationGrid(nn.Module):
         self.register_buffer("dx_g", torch.zeros(batch_size, device=device), persistent=True)
         self.register_buffer("dy_g", torch.zeros(batch_size, device=device), persistent=True)
         self.register_buffer("dpsi", torch.zeros(batch_size, device=device), persistent=True)
+        # Accumulated base height change since the anchor. The map stores height
+        # *relative to the base*, so a vertical base motion shifts every stored
+        # value: z_now = z_anchor - (base_z_now - base_z_anchor).
+        self.register_buffer("dz_g", torch.zeros(batch_size, device=device), persistent=True)
         self.register_buffer("yaw0", torch.zeros(batch_size, device=device), persistent=True)
 
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
     @torch.no_grad()
-    def accumulate_world(self, dx_w: torch.Tensor, dy_w: torch.Tensor, dyaw_w: torch.Tensor) -> None:
+    def accumulate_world(
+        self,
+        dx_w: torch.Tensor,
+        dy_w: torch.Tensor,
+        dyaw_w: torch.Tensor,
+        dz_w: torch.Tensor | None = None,
+    ) -> None:
         """Fold a world-frame base increment into the anchor-frame accumulation."""
         c = torch.cos(self.yaw0)
         s = torch.sin(self.yaw0)
         self.dx_g += c * dx_w + s * dy_w
         self.dy_g += -s * dx_w + c * dy_w
         self.dpsi = wrap_angle(self.dpsi + dyaw_w)
+        if dz_w is not None:
+            self.dz_g += dz_w
 
     @torch.no_grad()
     def warp_to_current(self) -> torch.Tensor:
@@ -92,7 +119,12 @@ class PersistentElevationGrid(nn.Module):
         res = self.resolution
         device = self.elev.device
         centers = self.x_min + (torch.arange(gs, device=device) + 0.5) * res
-        gx, gy = torch.meshgrid(centers, centers, indexing="ij")  # [gs, gs]
+        # The grid is stored as [y, x] (rows are y, columns are x, matching
+        # RayProjection's ``iy * gs + ix`` scatter). Coordinates are built with
+        # explicit broadcasting: ``meshgrid`` with two identical inputs hides the
+        # (ij)/(xy) convention, and a transposed warp silently smears the whole map.
+        gx = centers.view(1, -1).expand(gs, gs)  # x -> columns
+        gy = centers.view(-1, 1).expand(gs, gs)  # y -> rows
         c = torch.cos(self.dpsi).view(-1, 1, 1)
         s = torch.sin(self.dpsi).view(-1, 1, 1)
         xg = c * gx.unsqueeze(0) - s * gy.unsqueeze(0) + self.dx_g.view(-1, 1, 1)
@@ -102,52 +134,101 @@ class PersistentElevationGrid(nn.Module):
         x_norm = (2.0 * ix + 1.0) / gs - 1.0
         y_norm = (2.0 * iy + 1.0) / gs - 1.0
         grid = torch.stack([x_norm, y_norm], dim=-1)
-        return F.grid_sample(
-            self.elev, grid, mode="bilinear", padding_mode="border", align_corners=False
+        # Warp the coverage mask together with the elevation. ``padding_mode="border"``
+        # would flood every cell outside the anchor's footprint with plausible looking
+        # heights (the map silently became ~93% "valid"), so sampling uses zero padding
+        # and cells whose coverage drops out are restored to the hole sentinel.
+        valid = (self.elev > self.hole_value + 0.5).to(self.elev.dtype)
+        warped = F.grid_sample(self.elev, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+        coverage = F.grid_sample(valid, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+        # Height is base-relative, so the base's own vertical motion has to be
+        # compensated or the map smears by the gait bob (~1-2 cm per step).
+        warped = warped - self.dz_g.view(-1, 1, 1, 1)
+        return torch.where(
+            coverage > 0.5, warped, torch.full_like(warped, self.hole_value)
         )
 
-    @torch.no_grad()
-    def fuse(self, local_elev: torch.Tensor, local_logvar: torch.Tensor, base_yaw_world: torch.Tensor) -> None:
-        """Probabilistically fuse a fresh measurement after re-anchoring the grid.
+    def fuse(
+        self,
+        local_elev: torch.Tensor,
+        local_logvar: torch.Tensor,
+        base_yaw_world: torch.Tensor,
+        valid: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Probabilistically fuse a fresh prediction after re-anchoring the grid.
 
         The previous grid is warped into the new measurement frame first, fused
-        with the per-frame prediction, and the anchor is reset to the current
-        pose.
+        with the per-frame prediction, and the anchor is reset to the current pose.
+
+        Args:
+            local_elev: ``[B, gs, gs]`` or ``[B, 1, gs, gs]`` predicted elevation in
+                the current base frame.
+            local_logvar: matching log-variance.
+            base_yaw_world: ``[B]`` world yaw of the current base frame.
+            valid: optional ``[B, gs, gs]`` observation mask (cells with a LiDAR
+                return). Only observed cells may overwrite the map; inpainted cells
+                are a learned prior, not a measurement.
+
+        Returns:
+            ``[B, 1, gs, gs]`` readout of the post-fusion map. It is differentiable
+            with respect to ``local_elev`` on the cells that were fused.
         """
         if local_elev.ndim == 3:
             local_elev = local_elev.unsqueeze(1)
             local_logvar = local_logvar.unsqueeze(1)
+        if valid is not None:
+            valid = valid.unsqueeze(1) if valid.ndim == 3 else valid
+            valid = valid > 0.5
 
-        warped_elev = self.warp_to_current()
+        with torch.no_grad():
+            warped_elev = self.warp_to_current()
+            meas_var = torch.exp(local_logvar.detach())
 
-        meas_var = torch.exp(local_logvar)
-        valid = local_elev > (self.hole_value + 0.5)
+            obs_mask = local_elev.detach() > (self.hole_value + 0.5)
+            if valid is not None:
+                obs_mask = obs_mask & valid
 
-        eps = torch.finfo(meas_var.dtype).eps
-        r_eff = torch.maximum(meas_var, self.tau_min * self.var)
-        better = torch.logical_or(r_eff < self.var * 1.25, r_eff < 0.04)
+            eps = torch.finfo(meas_var.dtype).eps
+            r_eff = torch.maximum(meas_var, self.tau_min * self.var)
+            better = torch.logical_or(r_eff < self.var * 1.25, r_eff < 0.04)
 
-        p_meas = torch.zeros_like(r_eff)
-        if better.any():
-            prec_eff = 1.0 / (r_eff[better] + eps)
-            prec_prior = 1.0 / (self.var[better] + eps)
-            p_meas[better] = prec_eff / (prec_eff + prec_prior + eps)
-        take = torch.rand_like(p_meas) < p_meas
-        take = take & valid
+            p_meas = torch.zeros_like(r_eff)
+            if better.any():
+                prec_eff = 1.0 / (r_eff[better] + eps)
+                prec_prior = 1.0 / (self.var[better] + eps)
+                p_meas[better] = prec_eff / (prec_eff + prec_prior + eps)
+            take = (torch.rand_like(p_meas) < p_meas) & obs_mask
 
-        m_new = torch.where(take, local_elev, warped_elev)
-        v_new = torch.where(take, r_eff, self.var)
+            self.elev.copy_(torch.where(take, local_elev.detach(), warped_elev))
+            self.var.copy_(torch.where(take, r_eff, self.var))
 
-        self.elev.copy_(m_new)
-        self.var.copy_(v_new)
+            # Re-anchor to the current pose.
+            self.yaw0.copy_(wrap_angle(base_yaw_world))
+            self.dx_g.zero_()
+            self.dy_g.zero_()
+            self.dpsi.zero_()
+            self.dz_g.zero_()
 
-        # Re-anchor to the current pose.
-        self.yaw0.copy_(wrap_angle(base_yaw_world))
-        self.dx_g.zero_()
-        self.dy_g.zero_()
-        self.dpsi.zero_()
+        # Differentiable readout: gradient flows only through the cells fused now.
+        return torch.where(take, local_elev, warped_elev)
 
     @torch.no_grad()
+    @torch.no_grad()
+    def prior_channels(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Warped prior as ``(elev [B,1,gs,gs], valid [B,1,gs,gs])``.
+
+        ``elev`` uses ``hole_value`` where the map has never seen the cell; the
+        ``valid`` channel is a 0/1 mask so the U-Net can decide when to trust it.
+        """
+        warped = self.warp_to_current()
+        valid = (warped > self.hole_value + 0.5).to(warped.dtype)
+        return warped, valid
+
+    def fused(self) -> torch.Tensor:
+        """Current-pose view of the fused map (detached), ``[B,1,gs,gs]``."""
+        with torch.no_grad():
+            return self.warp_to_current()
+
     def crop_17x11(self) -> torch.Tensor:
         """Crop the current pose grid to the 17x11 teacher-consistent window.
 
@@ -169,6 +250,7 @@ class PersistentElevationGrid(nn.Module):
         self.dx_g[idx] = 0.0
         self.dy_g[idx] = 0.0
         self.dpsi[idx] = 0.0
+        self.dz_g[idx] = 0.0
         self.yaw0[idx] = 0.0
 
 

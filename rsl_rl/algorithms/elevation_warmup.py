@@ -15,6 +15,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from rsl_rl.networks.neural_elevation_predictor import build_elevation_input
 from rsl_rl.utils import resolve_optimizer
 
 
@@ -38,6 +39,8 @@ class ElevationWarmup:
         elevation_l1_weight: float = 1.0,
         elevation_grad_weight: float = 0.5,
         elevation_gate_weight: float = 0.05,
+        grid_memory: nn.Module | None = None,
+        memory_l1_weight: float = 0.25,
     ) -> None:
         self.device = device
         self.pose_estimator = pose_estimator.to(device)
@@ -49,6 +52,17 @@ class ElevationWarmup:
         self.elevation_l1_weight = elevation_l1_weight
         self.elevation_grad_weight = elevation_grad_weight
         self.elevation_gate_weight = elevation_gate_weight
+        # Optional persistent elevation grid. When provided, its warped prior is fed
+        # to the U-Net as two extra input channels (memory-conditioned completion)
+        # and the fused map is monitored against GT.
+        self.grid = grid_memory.to(device) if grid_memory is not None else None
+        self.memory_l1_weight = memory_l1_weight
+        # Heading integrated from the *estimated* yaw increment (dead reckoning).
+        # This is the anchor yaw fed to the grid: no simulator/odometry input.
+        self._psi_est: torch.Tensor | None = None
+        # Previous depth frame, used to detect sensor refresh without relying on the
+        # environment's age bookkeeping (and without any external odometry).
+        self._prev_depth: torch.Tensor | None = None
         self.base_lr = learning_rate
         self.lr_min = lr_min
 
@@ -88,6 +102,9 @@ class ElevationWarmup:
         elevation_mask: torch.Tensor,
         hole_value: float = -3.0,
         delta_mask: torch.Tensor | None = None,
+        depth_age: torch.Tensor | None = None,
+        base_yaw: torch.Tensor | None = None,
+        reset_mask: torch.Tensor | None = None,
     ) -> dict[str, float]:
         """One supervised step.
 
@@ -104,6 +121,17 @@ class ElevationWarmup:
             hole_value: value marking unobserved projection cells.
             delta_mask: optional ``[B]`` bool mask selecting displacement samples
                 (environments that were reset on this step are excluded).
+            depth_age: optional ``[B]`` depth-frame age. ``0`` means the depth image
+                is fresh this step, which is when the persistent grid may be fused
+                again (fusing a stale frame twice would double count it).
+            base_yaw: optional ``[B]`` world yaw used to re-anchor the persistent
+                grid after a fusion. **Normally left as ``None``**: the anchor yaw is
+                then the heading integrated from the displacement estimator's own
+                ``dyaw`` prediction, so the map never consumes simulator odometry
+                (required for deployment).
+            reset_mask: optional ``[B]`` bool mask of environments that just reset
+                (episode termination). Their grid is cleared and their displacement
+                is not accumulated.
 
         Returns:
             Loss means keyed by name.
@@ -113,14 +141,59 @@ class ElevationWarmup:
         angle, d_pred = self.pose_estimator(proprio)
         pitch, roll = angle[:, 0], angle[:, 1]
 
+        delta_pred = self.displacement_estimator(proprio[:, -1], prev_proprio)
+
         # Deterministic projection (no gradient through the projection itself,
         # but the pose estimates carry gradient into the elevation network).
         local_elev = self.ray_projection(depth_ranges, pitch, roll, d_pred)
         valid = (local_elev > hole_value + 1e-6).float()
-        elev_in = torch.stack([local_elev.clamp(-3.0, 3.0), valid], dim=1)
+
+        # --- persistent grid: warp by the estimated displacement, expose prior ---
+        prior_elev = prior_valid = None
+        if self.grid is not None:
+            if reset_mask is not None and reset_mask.any():
+                self.grid.reset(reset_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1))
+            step_delta = delta_pred.detach()
+            if reset_mask is not None:
+                keep = (~reset_mask.reshape(-1)).to(step_delta.dtype).unsqueeze(-1)
+                step_delta = step_delta * keep
+            if self._psi_est is None or self._psi_est.shape[0] != step_delta.shape[0]:
+                self._psi_est = torch.zeros(step_delta.shape[0], device=step_delta.device)
+            if reset_mask is not None and bool(reset_mask.any()):
+                self._psi_est = torch.where(
+                    reset_mask.reshape(-1).to(torch.bool), torch.zeros_like(self._psi_est), self._psi_est
+                )
+            # Dead reckoning: the anchor yaw is the integral of the *predicted* dyaw.
+            self._psi_est = self._psi_est + step_delta[:, 3]
+            self.grid.accumulate_world(
+                step_delta[:, 0], step_delta[:, 1], step_delta[:, 3], dz_w=step_delta[:, 2]
+            )
+            prior_elev, prior_valid = self.grid.prior_channels()
+
+        elev_in = build_elevation_input(local_elev, valid, prior_elev, prior_valid)
         elevation, log_var, gate = self.elevation_predictor(elev_in, return_gate=True)
 
-        delta_pred = self.displacement_estimator(proprio[:, -1], prev_proprio)
+        # Fuse only on fresh depth frames (age == 0); otherwise the same frame
+        # would be counted again every control step.
+        fused_readout = None
+        anchor_yaw = base_yaw.reshape(-1) if base_yaw is not None else (self._psi_est if self.grid is not None else None)
+        # A depth frame is "fresh" when the LiDAR buffer actually changed since the
+        # previous control step. This is data driven (works on the real robot where
+        # the driver publishes at 10 Hz) and does not depend on the env's age term.
+        if self._prev_depth is None or self._prev_depth.shape != depth_ranges.shape:
+            fresh = True
+        else:
+            fresh = bool((depth_ranges != self._prev_depth).any())
+        self._prev_depth = depth_ranges.detach().clone()
+        if self.grid is not None and anchor_yaw is not None:
+            if fresh:
+                fused = self.grid.fuse(
+                    elevation.detach(),
+                    log_var.detach(),
+                    anchor_yaw,
+                    valid=valid,
+                )
+                fused_readout = fused
 
         angle_loss = nn.functional.mse_loss(angle, angle_gt)
         d_loss = nn.functional.mse_loss(d_pred, d_gt)
@@ -168,6 +241,19 @@ class ElevationWarmup:
         obs_cells = valid > 0.5
         gate_loss = gate[obs_cells].mean() if obs_cells.any() else torch.zeros((), device=self.device)
 
+        # Memory-consistency term: on cells without a return this frame, the warped
+        # persistent map already carries the geometry seen a moment ago. Asking the
+        # completion head to agree with it (detached target) teaches hole filling
+        # from real past observations instead of pure neighbour extrapolation.
+        mem_loss = torch.zeros((), device=self.device)
+        mem_cells = 0.0
+        if fused_readout is not None and self.memory_l1_weight > 0.0:
+            mem_exist = fused_readout > (hole_value + 0.5)
+            mem_sel = elevation_mask.unsqueeze(1) & (~obs_cells).unsqueeze(1) & mem_exist
+            if bool(mem_sel.any()):
+                mem_loss = (elevation.unsqueeze(1) - fused_readout.detach()).abs()[mem_sel].mean()
+                mem_cells = float(mem_sel.float().mean())
+
         loss = (
             pose_loss
             + disp_loss
@@ -175,6 +261,7 @@ class ElevationWarmup:
             + self.elevation_l1_weight * elev_l1
             + self.elevation_grad_weight * grad_loss
             + self.elevation_gate_weight * gate_loss
+            + self.memory_l1_weight * mem_loss
         )
 
         # Safety net: if any loss term is non-finite, skip the step so a bad
@@ -218,6 +305,8 @@ class ElevationWarmup:
             "elevation_l1": elev_l1.item(),
             "elevation_grad": grad_loss.item(),
             "elevation_gate": gate_loss.item(),
+            "elevation_memory": mem_loss.item(),
+            "memory_cell_frac": mem_cells,
             "elevation_mse": elev_mse_value,
             "elevation_mae": elev_mae,
             "skipped": 0.0,
