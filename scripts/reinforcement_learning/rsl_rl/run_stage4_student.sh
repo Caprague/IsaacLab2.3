@@ -6,7 +6,7 @@
 #   bash scripts/reinforcement_learning/rsl_rl/run_stage4_student.sh
 #
 # 可选环境变量覆盖：
-#   NUM_ENVS=1024 MAX_ITERS=8001 DEVICE=cuda:0 SEED=42 TB_PORT=6006 \
+#   NUM_ENVS=2048 MAX_ITERS=8001 DEVICE=cuda:0 SEED=42 TB_PORT=6006 \
 #   USE_TMUX=1 bash run_stage4_student.sh
 #   WARMUP_CKPT_OVERRIDE=/path/to/warmup_20000.pt bash run_stage4_student.sh
 # =============================================================================
@@ -47,7 +47,7 @@ fi
 cd "$PROJECT_ROOT"
 
 # ---- 可覆盖参数 ----
-NUM_ENVS="${NUM_ENVS:-1024}"
+NUM_ENVS="${NUM_ENVS:-2048}"
 MAX_ITERS="${MAX_ITERS:-8001}"
 DEVICE="${DEVICE:-cuda:0}"
 SEED="${SEED:-42}"
