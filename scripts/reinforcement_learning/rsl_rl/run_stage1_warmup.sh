@@ -15,7 +15,29 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+
+# 健壮定位项目根：优先 $PROJECT_ROOT，其次从脚本目录向上找 isaaclab.sh，
+# 再其次用当前目录（须含 isaaclab.sh）。避免脚本放在项目根/子目录时按固定
+# 层数推断出错（例如脚本放项目根时 ../../.. 会算到 /）。
+_resolve_project_root() {
+  if [ -n "${PROJECT_ROOT:-}" ] && [ -f "$PROJECT_ROOT/isaaclab.sh" ]; then
+    echo "$PROJECT_ROOT"; return 0
+  fi
+  local d
+  d="$SCRIPT_DIR"
+  while [ "$d" != "/" ] && [ ! -f "$d/isaaclab.sh" ]; do
+    d="$(dirname "$d")"
+  done
+  if [ -f "$d/isaaclab.sh" ]; then echo "$d"; return 0; fi
+  if [ -f "$PWD/isaaclab.sh" ]; then echo "$PWD"; return 0; fi
+  return 1
+}
+
+PROJECT_ROOT="$(_resolve_project_root)"
+if [ -z "$PROJECT_ROOT" ]; then
+  echo "[ERROR] 无法定位 IsaacLab 项目根（未找到 isaaclab.sh）。请设置 PROJECT_ROOT 或 cd 到项目根后运行。" >&2
+  exit 1
+fi
 cd "$PROJECT_ROOT"
 
 NUM_ENVS="${NUM_ENVS:-2048}"
