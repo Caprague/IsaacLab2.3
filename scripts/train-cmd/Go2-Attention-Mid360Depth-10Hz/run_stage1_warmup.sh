@@ -13,7 +13,7 @@
 #   bash scripts/train-cmd/run_stage1_warmup.sh
 # 可选环境变量覆盖：
 #   NUM_ENVS=2048 MAX_STEPS=20000 LR=1e-3 LR_MIN=1e-5 DEVICE=cuda:0 SEED=42 \
-#   TB_PORT=6006 GRU_CKPT_OVERRIDE=/path/to/model.pt
+#   TB_PORT=6006 GRU_CKPT_OVERRIDE=/path/to/model.pt TAG=4090_24g
 #   DRY_RUN=1 只打印识别到的路径，不启动训练
 # =============================================================================
 set -uo pipefail
@@ -52,14 +52,15 @@ LR="${LR:-1e-3}"
 LR_MIN="${LR_MIN:-1e-5}"
 DEVICE="${DEVICE:-cuda:0}"
 SEED="${SEED:-42}"
+TAG="${TAG:-4090_24g}"
 TB_PORT="${TB_PORT:-6006}"
 GRU_CKPT_OVERRIDE="${GRU_CKPT_OVERRIDE:-}"
 
 GRU_LOG_ROOT="$PROJECT_ROOT/logs/rsl_rl/Go2-Loco-Skill-Walk-Mid360Depth-10Hz-GRU"
 WARMUP_LOG_ROOT="$PROJECT_ROOT/logs/rsl_rl/Go2-ElevationWarmup"
 TB_LOG_ROOT="$PROJECT_ROOT/logs/rsl_rl"
-SESSION="go2_elev_warmup_4090_${NUM_ENVS}_$(date +%m%d_%H%M%S)"
-CONSOLE_LOG="$PROJECT_ROOT/logs/go2_elev_warmup_4090_novideo_${NUM_ENVS}.log"
+SESSION="go2_elev_warmup_${TAG}_${NUM_ENVS}_$(date +%m%d_%H%M%S)"
+CONSOLE_LOG="$PROJECT_ROOT/logs/go2_elev_warmup_${TAG}_novideo_${NUM_ENVS}.log"
 mkdir -p "$PROJECT_ROOT/logs"
 
 # 冻结策略：GRU 下最新含 model_*.pt 的 run（-mindepth 1 排除日志根目录自身）
@@ -87,7 +88,7 @@ fi
 
 command -v tmux >/dev/null 2>&1 || { echo "[ERROR] tmux 未安装" >&2; exit 1; }
 
-TRAIN_CMD="cd '$PROJECT_ROOT' && ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train_elevation_warmup.py --task Go2-Loco-Elevation-Warmup --agent rsl_rl_distillation_cfg_entry_point --freeze_checkpoint '$GRU_CKPT' --num_envs $NUM_ENVS --max_steps $MAX_STEPS --lr $LR --lr_min $LR_MIN --device $DEVICE --seed $SEED --logger tensorboard --headless --run_name \"4090_24g_novideo_${NUM_ENVS}_warmup\" 2>&1 | tee -a '$CONSOLE_LOG'"
+TRAIN_CMD="cd '$PROJECT_ROOT' && ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train_elevation_warmup.py --task Go2-Loco-Elevation-Warmup --agent rsl_rl_distillation_cfg_entry_point --freeze_checkpoint '$GRU_CKPT' --num_envs $NUM_ENVS --max_steps $MAX_STEPS --lr $LR --lr_min $LR_MIN --device $DEVICE --seed $SEED --logger tensorboard --headless --run_name \"${TAG}_novideo_${NUM_ENVS}_warmup\" 2>&1 | tee -a '$CONSOLE_LOG'"
 SMI_CMD="watch -n 1 nvidia-smi"
 TB_CMD="cd '$PROJECT_ROOT' && tensorboard --logdir '$TB_LOG_ROOT' --port '$TB_PORT' --bind_all --reload_interval 5"
 

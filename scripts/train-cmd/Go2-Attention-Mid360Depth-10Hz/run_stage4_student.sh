@@ -47,6 +47,7 @@ NUM_ENVS="${NUM_ENVS:-2048}"
 MAX_ITERS="${MAX_ITERS:-8001}"
 DEVICE="${DEVICE:-cuda:0}"
 SEED="${SEED:-42}"
+TAG="${TAG:-4090_24g}"
 TB_PORT="${TB_PORT:-6006}"
 WARMUP_CKPT_OVERRIDE="${WARMUP_CKPT_OVERRIDE:-}"
 
@@ -54,8 +55,8 @@ TEACHER_LOG_ROOT="$PROJECT_ROOT/logs/rsl_rl/Go2-Loco-Attention-Walk"
 STAGE4_LOG_ROOT="$PROJECT_ROOT/logs/rsl_rl/Go2-Loco-Attention-Walk-Mid360Depth-10Hz"
 WARMUP_LOG_ROOT="$PROJECT_ROOT/logs/rsl_rl/Go2-ElevationWarmup"
 TB_LOG_ROOT="$PROJECT_ROOT/logs/rsl_rl"
-SESSION="go2_attn_mid360_stage4_4090_${NUM_ENVS}_$(date +%m%d_%H%M%S)"
-CONSOLE_LOG="$PROJECT_ROOT/logs/go2_attn_mid360_stage4_4090_novideo_${NUM_ENVS}.log"
+SESSION="go2_attn_mid360_stage4_${TAG}_${NUM_ENVS}_$(date +%m%d_%H%M%S)"
+CONSOLE_LOG="$PROJECT_ROOT/logs/go2_attn_mid360_stage4_${TAG}_novideo_${NUM_ENVS}.log"
 mkdir -p "$PROJECT_ROOT/logs"
 
 # ---- 1) stage3 特权教师（-mindepth 1 排除日志根目录自身）----
@@ -97,7 +98,7 @@ fi
 
 command -v tmux >/dev/null 2>&1 || { echo "[ERROR] tmux 未安装" >&2; exit 1; }
 
-TRAIN_CMD="cd '$PROJECT_ROOT' && ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train_attention_mid360.py --task Go2-Loco-Attention-Walk-Mid360Depth-10Hz-Stage4Student --agent rsl_rl_distillation_cfg_entry_point --load_run '$TEACHER_RUN' --checkpoint '$TEACHER_CKPT' --warmup_checkpoint '$WARMUP_CKPT' --num_envs $NUM_ENVS --max_iterations $MAX_ITERS --device $DEVICE --seed $SEED --logger tensorboard --headless --run_name \"4090_24g_novideo_${NUM_ENVS}_stage4\" 2>&1 | tee -a '$CONSOLE_LOG'"
+TRAIN_CMD="cd '$PROJECT_ROOT' && ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train_attention_mid360.py --task Go2-Loco-Attention-Walk-Mid360Depth-10Hz-Stage4Student --agent rsl_rl_distillation_cfg_entry_point --load_run '$TEACHER_RUN' --checkpoint '$TEACHER_CKPT' --warmup_checkpoint '$WARMUP_CKPT' --num_envs $NUM_ENVS --max_iterations $MAX_ITERS --device $DEVICE --seed $SEED --logger tensorboard --headless --run_name \"${TAG}_novideo_${NUM_ENVS}_stage4\" 2>&1 | tee -a '$CONSOLE_LOG'"
 SMI_CMD="watch -n 1 nvidia-smi"
 TB_CMD="cd '$PROJECT_ROOT' && tensorboard --logdir '$TB_LOG_ROOT' --port '$TB_PORT' --bind_all --reload_interval 5"
 
