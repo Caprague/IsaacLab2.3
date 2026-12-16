@@ -3,6 +3,10 @@
 本文件为 AI 编程助手（Claude Code、Cursor Agent 等）提供项目级的行为规范，
 确保所有自动化代码贡献与 Isaac Lab 项目的人类开发者标准保持一致。
 
+> **如果你是来处理 `Go2-Attention-Mid360Depth-10Hz` 深度高程管线的**（训练、调参、改网络、
+> 云端跑任务），先跳到 **第 9 章**：那里有该管线的目标、文件地图、启动脚本、评估口径、
+> 可部署性检查与强制冒烟流程，优先级高于第 1–8 章的通用规范。
+
 ---
 
 ## 1. 项目概述
@@ -288,5 +292,209 @@ ruff format .
 
 ---
 
-> **最后更新**: 2026-07-25
+# 9. Go2 深度高程管线 — 自动化执行准则（云端 Agent 必读）
+
+> 本章针对 **`Go2-Attention-Mid360Depth-10Hz`** 管线（下称"目标管线"）。它与"通用 Isaac Lab 规范"
+> 冲突时，**以本章为准**；本章未覆盖的仍按第 1–8 章执行。
+>
+> 目标管线仍在改造中，`v0.2.1` 分支是唯一有效分支。**动任何代码前先读**
+> `docs/记录文档/参考改进/` 下的设计、决策、修复记录——那里记录了已踩过的坑，重复踩坑视为严重错误。
+
+## 9.1 训练执行目标
+
+一句话：**用 10Hz 的 Mid360 深度帧，在线生成机器人中心 3m×3m 的局部高程图（含不确定性），
+并为 50Hz 控制策略提供地形表征**，全程不依赖外部里程计、不依赖仿真真值。
+
+```
+10Hz:  depth[5760] ──► PoseEstimator(θ,φ,d) ──► RayProjection ──► 30×30 local_elev(+valid)
+                                                                    │
+                                          U-Net(4ch) ──► elev + logvar(30×30)
+                                                                    │
+                     PersistentElevationGrid ──概率融合──► 持久网格(30×30)
+50Hz:  proprio ──► DisplacementEstimator(Δx,Δy,Δz,Δψ) ──► warp 持久网格 ──► crop 17×11×3
+                                                                    │
+                                              AME2EncoderGrid ──► map_emb[64] ──► Actor
+```
+
+两阶段训练：
+
+| 阶段 | 目的 | 冻结对象 | 优化对象 | 入口脚本 |
+|------|------|----------|----------|----------|
+| 1 预热 | 让三网学会几何/补全 | GRU 行走策略 `model_8000.pt` | PoseEstimator / DisplacementEstimator / U-Net | `run_stage1_warmup.sh` |
+| 2 联合蒸馏 | 学生接入蒸馏 + 高程联合优化 | stage3 教师 `model_42000.pt` | 上述三网 + AME2Encoder + Actor | `run_stage4_student.sh` |
+
+**必须牢记的三条契约**
+
+1. `mid360_depth`（GRU 环境，`log_k=10` 压缩）是**冻结策略的特征**，禁止改动；
+   几何链路一律用米制 `mid360_depth_raw`（`log_k=0`，5761 = 5760 + age）。
+2. 高程网格存的是**相对 base 的 z（地面为负）**；GT 用 `hit_z - base_z`。
+   正离地高度只出现在 `elev_full` 观测里，由算法内部取负。
+3. 位移/航向只能来自 `DisplacementEstimator` 的预测（含 anchor 航向自积分），
+   **前向里出现仿真位姿 = 不可部署 = 必须回退**。
+
+## 9.2 涉及文件地图
+
+| 角色 | 路径 | 注意 |
+|------|------|------|
+| 预热环境 | `source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/config/go2/go2_loco_elevation_warmup_cfg.py` | `height_scanner_full`(30×30 GT)、`mid360_depth_raw` |
+| 目标环境（4 阶段） | `.../go2/go2_loco_attention_walk_mid360_depth_10hz_cfg.py` | `elev_full`(900) 只给算法；`mid360_depth_raw` 只给 policy 组 |
+| GRU 载体环境 | `.../go2/go2_loco_skill_walk_mid360_depth_10hz_gru_cfg.py` | 载体，尽量不改 |
+| agent 配置 | `.../go2/agents/rsl_rl_distillation_cfg_attention_walk_mid360_depth_10hz.py`、`..._walk_mid360_depth_10hz_gru.py` | `obs_groups` / `depth_obs_group` |
+| 网络 | `rsl_rl/networks/{pose_estimator,displacement_estimator,ray_projection,neural_elevation_predictor,elevation_grid_memory,ame2_encoder_grid}.py` | 纯 torch，禁止 import isaaclab |
+| 模块 | `rsl_rl/modules/student_attention_mid360.py`（学生）、`actor_critic_attention.py`（教师） | 学生含几何前端 |
+| 算法 | `rsl_rl/algorithms/{elevation_warmup,attention_distillation}.py` | 损失与指标在此 |
+| 训练脚本 | `scripts/reinforcement_learning/rsl_rl/{train_elevation_warmup,train_attention_mid360}.py` | 观测→GT→loss 的胶水 |
+| 评估 | `scripts/experiments/diag_warmup_elevation.py`（量化）、`eval_warmup_visual.py`（可视化） | 见 §9.6 |
+| 单测 | `scripts/tools/test/test_persistent_elevation_grid.py` 等 | 免仿真，秒级 |
+| 启动脚本 | `scripts/train-cmd/Go2-Attention-Mid360Depth-10Hz/GPUFree_4090_24g/*.sh` | 见 §9.5 |
+| 文档 | `docs/记录文档/参考改进/*`、`docs/记录文档/训练管线/*` | 必读+必更新 |
+| 弃用但保留 | `rsl_rl/networks/slot_mita_encoder.py`、`terrain_local_encoder.py` | 冻结教师依赖，**禁止删除** |
+
+## 9.3 观测契约速查
+
+| obs group | 形状 | 语义 | 消费者 |
+|-----------|------|------|--------|
+| `proprioception_noised` | 6×47（GRU）/ 10×45（Attention） | 重力三元组下标 **GRU `[8:11]` / Attention `[6:9]`** | 所有网络 |
+| `mid360_depth` | 5761 | `2·log(1+10r)/log(26)·2.5`，仅供冻结 GRU 策略 | GRU 策略 |
+| `mid360_depth_raw` | 5761 | 米制 range + `depth_image_age` | 高程前端 / stage4 学生 |
+| `height_scanner` | 187 | 17×11 特权扫描（critic/教师） | critic/teacher |
+| `height_scanner_full` | 900 | 30×30 米制 GT，符号 `hit_z-base_z`（负） | 预热监督 |
+| `elev_full` | 900 | 30×30 正离地高度（算法内取负） | stage4 监督 |
+| `mapScans` | 187 | 教师地图 token | teacher |
+
+> `ObservationManager` 的顺序是 **noise → clip → scale**。判断"是否被截断"必须按此顺序算，
+> 且任何"把观测当物理量继续算"的下游都必须吃米制副本。
+
+## 9.4 训练管线要点
+
+**阶段 1（`train_elevation_warmup.py`）** 每控制步：
+`PoseEstimator → RayProjection → 4 通道输入(当前投影/valid/warp 后先验/先验 valid) → U-Net →
+(深度帧新鲜时) grid.fuse → 融合读出`；
+损失 = `MSE(θ,φ,d) + MSE(δ) + β-NLL(β=0.5) + 1.0·L1 + 0.5·水平梯度 + 0.05·门控透传 + 0.25·memory L1`；
+每 100 步存 `warmup_<step>.pt`（含三网 + ray_projection state）。
+
+**阶段 2（`train_attention_mid360.py`）**：
+冻结教师蒸馏（action/state/map_emb）+ 高程补全项；warmup 三网以 `.pt` 预加载
+（47→45 维裁剪、2→4 通道零填充均已在 `load_warmup` / `--init_checkpoint` 中处理）。
+
+**常用可调项（一次只动一个）**：损失权重、LR/余弦调度、网络宽度（≤2×）、env 数量。
+**禁止**：改监督 mask 让指标好看、把 GT 塞进前向、在评估脚本里用 GT 喂网络。
+
+## 9.5 启动脚本规范
+
+```bash
+export ISAACSIM_PATH=/root/isaacsim
+export ISAACLAB_PATH=/root/gpufree-data/IsaacLab2.3     # 本机为 /home/robot/Isaac/IsaacLab2.3
+bash scripts/train-cmd/Go2-Attention-Mid360Depth-10Hz/GPUFree_4090_24g/run_stage1_warmup.sh
+```
+
+- **只支持 tmux**：单 window 三 pane（左=训练，右上=`watch -n 1 nvidia-smi`，右下=tensorboard）；
+  pane 用 `#{pane_id}` 定位（兼容 base-index 0/1 差异）。
+- 支持 `DRY_RUN=1` 打印而不启动；可覆盖 `NUM_ENVS / MAX_STEPS / LR / LR_MIN / SEED / TAG / TB_PORT`。
+- 长跑必须 `tee -a logs/<name>.log`；**禁止 `nohup … &`**（会话结束会被回收，日志会"凭空消失"）。
+- 显存参考：warmup 2048 env ≈ **22.6 GiB / 24 GiB**（临界）；stage4 2048 env ≈ 11 GiB；
+  OOM 时先降 env（1536 → 1024），不要先砍 batch/episode。
+
+## 9.6 评估方式与验收口径
+
+**量化（首选）**：`diag_warmup_elevation.py --num_envs 8 --frames 20 --headless --seed 1234 --warmup_checkpoint <pt>`
+
+| 指标 | 含义 | 健康值 |
+|------|------|--------|
+| `mae_all` / `mae_centre` / `mae_periphery` | 全网格 / 中心 17×11 / 外围 | 收敛 < 0.05 / < 0.04 / < 0.08 m |
+| `mae_measured_obs` | **纯几何投影**误差（不经网络） | < 0.10 m（旧 bug 时 1.18 m） |
+| `mae_observed` / `mae_hole` | 有回波 / 需补全 | 前者≈几何误差，后者越小越好 |
+| `grad_ratio` | `E\|Δpred\| / E\|Δgt\|` | 0.7–1.3（<0.6 变糊，>2 是噪声） |
+| `edge_gain` / `flat_pred_abs` | 阶跃保真 / 平坦区虚假起伏 | 越大越好 / < 0.03 m |
+| `gate_observed` | 有回波处门控（0=透传测量） | 0.2–0.5 |
+| `pitch_err` / `roll_err`（含 bias） | 位姿估计 | < 0.03 rad，bias≈0 |
+| `mae_fused` vs `mae_single_same` / `fused_gain` | 记忆融合收益（同 cell 比较） | `fused_gain > 0` 才开记忆 |
+
+**口径纪律**：只在 `GT mask ∧ 有效 cell` 上求均值，绝不把 `-3` 哨兵混进误差；跨 run 比较必须固定 `--seed`。
+`--memory_oracle_disp` 用真值 warp，仅用于归因（逻辑错 vs 估计器弱），不得作为成绩。
+
+**定性**：`eval_warmup_visual.py`（三类点云 + 实时曲线），只做视觉确认。
+**训练曲线**：`pose_loss/angle_loss/d_loss/displacement_loss/elevation_{nll,l1,grad,gate,memory,mse,mae}/skipped/lr`。
+`elevation_nll` 为负是 β-NLL 的正常现象，**不要**当成 bug。
+
+**阶段1 放行门槛**：全网格 MAE < 0.05 m（或中心 <0.04 且外围 <0.08）、pitch/roll < 0.03 rad、
+δ 位移 < 5 mm/step、`skipped=0` 连续 3 个 eval 点。
+**阶段2 放行门槛**：`elevation_completion` 稳定下降、`action_distillation` 不发散、无 NaN、
+`Peak CUDA` 不触顶、导出 `policy.pt` 可 forward。
+
+## 9.7 自主优化训练效果的准则
+
+1. **先诊断再调参**：按指标链定位——几何(`mae_measured_obs`) → 位姿(`pitch/roll`) →
+   网络(`mae_observed/hole`) → 锐度(`edge_gain/grad_ratio`)。哪一环最差先修哪一环。
+2. **一次只改一个变量**，写清假设、预期指标变化、回滚点；改完必须 A/B（同 seed、同 env 数）。
+3. 允许：损失权重、LR/调度、宽度、env 数、损失项增删（需 A/B 证据）。
+4. 禁止：放宽/缩小监督 mask 提升指标、任何 GT 进前向、用仿真真值替代预测位移、
+   在评估口径里"只算好看的子集"。
+5. 若 A/B 无显著差异（<10%），**默认保留更简单/更可部署的实现**。
+
+## 9.8 可部署性检查清单（每次改动过一遍）
+
+- [ ] 前向只吃观测 + 自身预测；**无** `robot.data.*` / GT / 仿真时间
+- [ ] 网络层不 import `isaaclab`/`omni`（依赖只许出现在 env 与脚本层）
+- [ ] 单位与归一化明确：米制 vs 策略特征分开，`scale/clip` 语义写进注释
+- [ ] 频率契约：10Hz 深度 / 50Hz 控制；新鲜度用数据变化或驱动时间戳判定
+- [ ] 有状态模块（持久网格）随 `dones` 清零，batch 维 = env 数
+- [ ] 退化输入有界：depth 全 0 / inf / NaN 时输出仍有限（不能 NaN 传播）
+- [ ] 导出路径（TorchScript/ONNX）形状一致、无 Python 分支依赖
+- [ ] 显存/算力：单步开销可接受，2048 env 训练不 OOM
+
+## 9.9 改完必须自查（Review 清单）
+
+形状与广播（尤其 `[B,H,W]` vs `[B,1,H,W]`）、单位与符号、mask 语义（valid 是"有回波"还是"GT 有效"）、
+边界（空 mask / 全空洞 / 全 reset / 单 env）、随机性（WTA 采样需可复现/可关闭）、dtype 与 device、
+`no_grad` 使用是否恰当（状态更新要 `no_grad`，可微读出要保留梯度）、
+输入通道数一致性、checkpoint 兼容（state_dict 形状变化必须提供热启动方案，如 `--init_checkpoint`）。
+
+## 9.10 冒烟测试强制规则
+
+| 档 | 内容 | 时长 | 通过标准 |
+|----|------|------|----------|
+| L0 | 纯 torch 单测（形状/梯度/恒等性/收敛） | 秒级 | 断言全过 |
+| L1 | 8 env × 25 step 预热；8 env × 2 iter stage4 | ≤2 min | 无 NaN、loss 有限、`skipped=0`、关键 obs 组形状正确 |
+| L2 | `diag_warmup_elevation.py` 8 env × 20 帧（固定 seed） | ~5 min | 指标不劣于改动前基线 |
+
+**规则**：任何影响前向/监督/观测的改动，L0+L1 必须通过才允许提交；涉及高程质量的改动追加 L2。
+提交信息里写明"跑了哪几档、关键数字"。禁止"先提交再测"。
+
+## 9.11 提交与记录
+
+- 提交信息：`<type>: <中文描述>`（feat/fix/docs/refactor/test/chore），末尾
+  `Co-Authored-By: Claude <noreply@anthropic.com>`。
+- 结构性改动必须同步更新 `docs/记录文档/参考改进/`：问题 → 根因 → 改动 → 证据（数字）→ 回滚点。
+- 改动前把 `git rev-parse HEAD` 写进记录；云端改动前先 `cp x x.bak.<时间戳>` 并 `md5sum` 校验。
+- **禁止**修改 `_isaac_sim/`；**禁止** force push。
+
+## 9.12 云端执行注意
+
+- 密码/令牌不入库、不进日志；连接用交互式或 paramiko（密码走环境变量）。
+- sim 退出可能挂住：`pkill -9 -f <script>` 后确认 `nvidia-smi` 显存归零再起下一个任务
+  （否则会报 `CUDA error: an illegal memory access`，那是显存被占，不是代码 bug）。
+- 2048 env 首次初始化约 **30–35 min**（O(env) 的 mesh 注册，两轮），不要误判卡死；
+  进度看 `/tmp/isaaclab/logs/isaaclab_*.log` 里的 `env_XXXX`。
+- checkpoint 兼容矩阵：`v1–v3`(2ch，已废) / `v4`(2ch) / 记忆版(4ch，需 `--init_checkpoint` 热启动)。
+- 训练完成后先 `diag` 再上 stage4；不要拿未验收的 warmup 权重开蒸馏。
+
+## 9.13 已知坑（历史教训，勿重犯）
+
+| 坑 | 现象 | 正确做法 |
+|----|------|----------|
+| 深度用压缩特征当米 | 纯投影误差 1.18 m，网络学会忽略测量 | 几何链路用 `mid360_depth_raw` |
+| GT 符号与网格相反 | gated 透传失效，台阶被抹平 | GT = `hit_z - base_z`（负） |
+| 时间平均估位姿 | 2Hz 步态下相位滞后，误差卡 0.05 rad | 取最新帧 + 重力解析先验 |
+| 两级 stride-2 U-Net | 最细特征 0.4 m/格，无法表示一格台阶 | 单级 stride-2 + 全分辨率解码 |
+| gate 初值≈0.5 | 把自身平滑值混进观测 | 门控权重零初始化 + bias −5 |
+| `meshgrid` 同名参数 | warp 把地图转置，融合反而更差 | 显式广播 + 恒等 warp 断言 |
+| `grid_sample(padding_mode="border")` | 边界值漫灌，覆盖率 58%→93% 假有效 | zero padding + 同步 warp 掩码 |
+| reset 帧进位移 GT | loss 冲到 20+，污染权重 | 用 `dones` 掩码剔除 |
+| 位移真值/仿真 yaw | 训练好看、实机不可用 | 一律用估计值，航向自积分 |
+| `nohup &` 起训练 | 进程随会话被回收，日志消失 | tmux + `tee` |
+
+---
+
+> **最后更新**: 2026-12-16（新增第 9 章：Go2 深度高程管线自动化执行准则）
 > **维护者**: Isaac Lab Project Developers
