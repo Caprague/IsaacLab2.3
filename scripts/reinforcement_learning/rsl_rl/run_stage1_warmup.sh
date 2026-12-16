@@ -14,12 +14,19 @@
 # =============================================================================
 set -uo pipefail
 
+# 复用外部 ISAACSIM_PATH / ISAACLAB_PATH（若已设置则透传给 isaaclab.sh 子进程）
+[ -n "${ISAACSIM_PATH:-}" ] && export ISAACSIM_PATH
+[ -n "${ISAACLAB_PATH:-}" ] && export ISAACLAB_PATH
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 健壮定位项目根：优先 $PROJECT_ROOT，其次从脚本目录向上找 isaaclab.sh，
 # 再其次用当前目录（须含 isaaclab.sh）。避免脚本放在项目根/子目录时按固定
 # 层数推断出错（例如脚本放项目根时 ../../.. 会算到 /）。
 _resolve_project_root() {
+  if [ -n "${ISAACLAB_PATH:-}" ] && [ -f "$ISAACLAB_PATH/isaaclab.sh" ]; then
+    echo "$ISAACLAB_PATH"; return 0
+  fi
   if [ -n "${PROJECT_ROOT:-}" ] && [ -f "$PROJECT_ROOT/isaaclab.sh" ]; then
     echo "$PROJECT_ROOT"; return 0
   fi
