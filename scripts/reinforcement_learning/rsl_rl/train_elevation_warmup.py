@@ -44,6 +44,12 @@ parser.add_argument("--no_cosine", action="store_true", default=False, help="Dis
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment.")
 parser.add_argument("--freeze_checkpoint", type=str, default=FREEZE_CHECKPOINT, help="Frozen GRU policy checkpoint.")
 parser.add_argument(
+    "--init_checkpoint",
+    type=str,
+    default=None,
+    help="Warm-start the three front-end nets from an existing warmup_*.pt (channel-growth aware).",
+)
+parser.add_argument(
     "--no_memory",
     action="store_true",
     default=False,
@@ -94,6 +100,34 @@ from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper  # noqa: E
 from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 
 import isaaclab_tasks  # noqa: F401
+
+
+def _load_pretrained(module, state: dict, name: str) -> None:
+    """Load ``state`` into ``module``, tolerating input-channel growth.
+
+    Used to warm-start the 4-channel (memory-conditioned) elevation predictor from a
+    2-channel checkpoint: the extra input channels are zero-initialised, so the prior
+    starts with no effect and is learned from there.
+    """
+    target = module.state_dict()
+    patched, skipped = {}, []
+    for key, value in state.items():
+        if key not in target:
+            skipped.append(key)
+            continue
+        tgt = target[key]
+        if value.shape == tgt.shape:
+            patched[key] = value
+        elif value.dim() == 4 and tgt.dim() == 4 and value.shape[0] == tgt.shape[0] and value.shape[2:] == tgt.shape[2:]:
+            grown = tgt.clone().zero_()
+            grown[:, : value.shape[1]] = value
+            patched[key] = grown
+            print(f"[init] {name}.{key}: {tuple(value.shape)} -> {tuple(tgt.shape)} (extra channels zeroed)", flush=True)
+        else:
+            skipped.append(f"{key} {tuple(value.shape)} vs {tuple(tgt.shape)}")
+    module.load_state_dict(patched, strict=False)
+    if skipped:
+        print(f"[init] {name}: skipped {len(skipped)} tensors: {skipped[:4]}", flush=True)
 
 
 def _quat_to_rpy(q_wxyz: torch.Tensor):
@@ -157,6 +191,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     displacement_estimator = DisplacementEstimator(proprio_dim=proprio_dim)
     elevation_predictor = NeuralElevationPredictor(grid_size=30, in_channels=4)
     ray_projection = RayProjection(grid_size=30, resolution=0.1)
+    if args_cli.init_checkpoint:
+        print(f"[INFO] Warm-starting front-end from: {args_cli.init_checkpoint}", flush=True)
+        init = torch.load(args_cli.init_checkpoint, map_location="cpu", weights_only=False)
+        _load_pretrained(pose_estimator, init["pose_estimator"], "pose_estimator")
+        _load_pretrained(displacement_estimator, init["displacement_estimator"], "displacement_estimator")
+        _load_pretrained(elevation_predictor, init["elevation_predictor"], "elevation_predictor")
+
     # Persistent robot-centric elevation grid: previous predictions are warped by
     # the estimated displacement and fed back as the U-Net's memory channels.
     grid_memory = None
