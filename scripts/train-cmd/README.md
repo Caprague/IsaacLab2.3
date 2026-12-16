@@ -82,3 +82,19 @@ TAG=a100_80g NUM_ENVS=16384 TB_PORT=6007 \
 - 新脚本接入、路径或服务器变更后，必须先 `DRY_RUN=1` 校验通过，再正式启动。
 
 > 补充公共约定：项目根优先 `$ISAACLAB_PATH`，否则自脚本目录向上查找 `isaaclab.sh`，再否则 `$PWD`；`ISAACSIM_PATH` / `ISAACLAB_PATH` 必须导出。
+
+---
+
+## 版本兼容性提示（2026-12-16）
+
+高程三网（`PoseEstimator` / `NeuralElevationPredictor`）在 2026-12-16 做过结构性修改
+（重力解析先验、单级 stride-2 + 全分辨率解码、有效性感知门控、米制深度输入）：
+
+- **只有 v4 及之后的 `Go2-ElevationWarmup/<run>/warmup_*.pt` 能被 stage4 加载**；
+  v1/v2/v3 的预热权重与 `2026-12-16_03-55-16_*` 等同批产物均不兼容（`load_state_dict`
+  会报 shape mismatch）。
+- `run_stage4_student.sh` 取"最新 run 目录 + 最新 `warmup_*.pt`"，正常情况下会自动选到 v4；
+  若目录里混入旧 run，请显式指定 `WARMUP_CKPT_OVERRIDE`。
+- 高程管线的常规体检工具：`scripts/experiments/diag_warmup_elevation.py`
+  （分区域 MAE / 梯度保真度 / 门控统计 / 纯几何投影误差，`--seed` 固定地形便于对比）。
+  详见 `docs/记录文档/参考改进/修复记录-高程监督与台阶锐化-2026-12-16.md`。
