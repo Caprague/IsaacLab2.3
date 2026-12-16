@@ -356,3 +356,26 @@ TERM=xterm ./isaaclab.sh -p scripts/reinforcement_learning/rsl_rl/train_attentio
 - 验证：8 环境实测 `mid360_depth_image` NaN 从 34722 降为 0，补全输出全部有限；
   64 环境 1 轮 Stage4 蒸馏（legacy teacher）update/backward 成功，损失有限
   （completion_grid=0.158、completion_conf=0.692、completion_body=0.624）。
+
+---
+
+## 2026-12-16 19:0x — v0.2.1 推送与云端仓库重建
+
+- **本地分支**：`v0.2.1`，HEAD `3a990bb4`（stage4 记忆状态存 rollout + 网格老化/置信衰减）。
+- **推送方式**（本机无 PAT、`127.0.0.1:7897` 未开，改用 GNOME 键值里的蓝海加速 `127.0.0.1:17890`
+  + GitHub 的 443 端口 SSH）：
+  ```bash
+  export GIT_SSH_COMMAND="ssh -o ProxyCommand='nc -X connect -x 127.0.0.1:17890 %h %p' -o StrictHostKeyChecking=accept-new"
+  git push ssh://git@ssh.github.com:443/Caprague/IsaacLab2.3.git v0.2.1:refs/heads/v0.2.1
+  # 结果: d908c4ae..3a990bb4  v0.2.1 -> v0.2.1
+  ```
+  经验：`ssh -p 22` 走代理超时；`ssh.github.com:443` 正常认证（key 属于 Caprague）。
+- **云端重建**：旧目录改名为 `IsaacLab2.3.old.20261216_190818`（恢复点），用本机
+  `git bundle`（67 MB，md5 一致）在云端 `git clone -b v0.2.1`；`logs/`(336 MB, 含 v4 `warmup_20000.pt`)、
+  `blobs/`、`outputs/` 迁回；`_isaac_sim -> /isaac-sim` 重建。
+- **LFS 坑**：bundle 不含 LFS 对象，云端 clone 卡在 smudge。处理方式：
+  `git -c filter.lfs.smudge=cat ... restore --source=HEAD :/` 铺平指针 → 再用旧目录的真实文件覆盖
+  15 个 LFS 路径 → `git status` 干净（clean filter 校验通过），22 MB `instanceable_meshes.usd` 等资产可用。
+- **验证**：本地 / 远端 / 云端三处 HEAD 均为 `3a990bb4`；云端 `git status` 空；
+  `elevation_grid_memory.py` / `rollout_storage.py` / `student_attention_mid360.py` / `AGENTS.md`
+  的 md5 本地与云端逐一致；云端 `scripts/tools/test/test_persistent_elevation_grid.py` 跑通（PASS）。
