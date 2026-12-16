@@ -140,6 +140,12 @@ class AttentionDistillation:
 
     def act(self, obs: TensorDict) -> torch.Tensor:
         self.transition.student_actions = self.policy.act(obs).detach()
+        # Record the memory-conditioned encoder input for the PPO update. The update
+        # replays minibatches out of order, so the stateful grid cannot be recomputed
+        # there; without this the student would train with a different map than the
+        # one it acts on.
+        last_grid = getattr(self.policy, "last_grid", None)
+        self.transition.grid_crop = last_grid() if callable(last_grid) else None
         self.transition.privileged_actions = self.policy.evaluate_teacher(obs).detach()
         self.transition.actions = self.transition.student_actions
         self.transition.values = self.policy.evaluate(obs).detach()
@@ -200,8 +206,9 @@ class AttentionDistillation:
             old_sigma_batch,
             _,
             _,
+            grid_batch,
         ) in generator:
-            self.policy.act(obs_batch)
+            self.policy.act(obs_batch, cached_grid=grid_batch)
             actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
             value_batch = self.policy.evaluate(obs_batch)
             entropy_batch = self.policy.entropy
@@ -245,13 +252,13 @@ class AttentionDistillation:
 
             teacher_actions, teacher_embedding, teacher_state_embedding = self.policy.get_teacher_outputs(obs_batch)
             action_distill_loss = self.loss_fn(mu_batch, teacher_actions)
-            student_embedding = self.policy.get_student_map_embedding(obs_batch)
+            student_embedding = self.policy.get_student_map_embedding(obs_batch, cached_grid=grid_batch)
             embedding_loss = self.loss_fn(student_embedding, teacher_embedding)
             student_state_embedding = self.policy.get_student_state_embedding(obs_batch)
             state_align_loss = self.loss_fn(student_state_embedding, teacher_state_embedding)
 
             # Full-grid elevation completion + L1 / gradient sharpening (step edges).
-            student_elevation = self.policy.get_student_elevation(obs_batch)  # [B, 30, 30]
+            student_elevation = self.policy.get_student_elevation(obs_batch, cached_grid=grid_batch)  # [B, 30, 30]
             elevation_gt, elevation_mask = self._elevation_gt(obs_batch)
             zero = torch.zeros((), device=self.device)
             if elevation_mask.any():

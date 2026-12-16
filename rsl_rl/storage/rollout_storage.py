@@ -30,6 +30,8 @@ class RolloutStorage:
             self.action_mean: torch.Tensor | None = None
             self.action_sigma: torch.Tensor | None = None
             self.hidden_states: tuple[HiddenState, HiddenState] = (None, None)
+            # Memory-conditioned encoder input (``[B, 3, 11, 17]``) recorded at act time.
+            self.grid_crop: torch.Tensor | None = None
 
         def clear(self) -> None:
             self.__init__()
@@ -78,6 +80,9 @@ class RolloutStorage:
             self.returns = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
             self.advantages = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
 
+        # Memory-conditioned grid crop (attention distillation with persistent grid)
+        self.grid_crops: torch.Tensor | None = None
+
         # For RNN networks
         self.saved_hidden_state_a = None
         self.saved_hidden_state_c = None
@@ -116,6 +121,18 @@ class RolloutStorage:
             self.actions_log_prob[self.step].copy_(transition.actions_log_prob.view(-1, 1))
             self.mu[self.step].copy_(transition.action_mean)
             self.sigma[self.step].copy_(transition.action_sigma)
+
+        # Memory-conditioned grid crop (allocated lazily on the first transition)
+        grid_crop = getattr(transition, "grid_crop", None)
+        if grid_crop is not None:
+            if self.grid_crops is None:
+                self.grid_crops = torch.zeros(
+                    self.num_transitions_per_env,
+                    *grid_crop.shape,
+                    device=self.device,
+                    dtype=grid_crop.dtype,
+                )
+            self.grid_crops[self.step].copy_(grid_crop)
 
         # For RNN networks
         self._save_hidden_states(transition.hidden_states)
@@ -219,6 +236,7 @@ class RolloutStorage:
         advantages = self.advantages.flatten(0, 1)
         old_mu = self.mu.flatten(0, 1)
         old_sigma = self.sigma.flatten(0, 1)
+        grid_crops = self.grid_crops.flatten(0, 1) if self.grid_crops is not None else None
 
         for epoch in range(num_epochs):
             for i in range(num_mini_batches):
@@ -256,6 +274,7 @@ class RolloutStorage:
                         hidden_state_c_batch,
                     ),
                     masks_batch,
+                    grid_crops[batch_idx] if grid_crops is not None else None,
                 )
 
     # For reinforcement learning with recurrent networks
@@ -328,6 +347,7 @@ class RolloutStorage:
                         hidden_state_c_batch,
                     ),
                     masks_batch,
+                    grid_crops[batch_idx] if grid_crops is not None else None,
                 )
 
                 first_traj = last_traj

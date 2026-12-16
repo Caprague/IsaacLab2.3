@@ -23,6 +23,7 @@ from rsl_rl.modules.actor_critic_attention import ActorCriticAttention
 from rsl_rl.networks import (
     AME2EncoderGrid,
     DisplacementEstimator,
+    PersistentElevationGrid,
     MLP,
     NeuralElevationPredictor,
     PoseEstimator,
@@ -68,6 +69,9 @@ class StudentAttentionAME2(nn.Module):
         init_noise_std: float = 1.0,
         noise_std_type: str = "scalar",
         gravity_slice: tuple[int, int] | None = (6, 9),
+        enable_memory: bool = True,
+        memory_max_age: float = 15.0,
+        memory_warp_var_gain: float = 0.5,
         basic_obs_dims_list: list[int] | None = None,
         basic_obs_history_length: int = 3,
         **kwargs,
@@ -98,6 +102,7 @@ class StudentAttentionAME2(nn.Module):
         self.depth_channels = depth_channels
         self.depth_flat_dim = depth_height * depth_width * depth_channels
         self.grid_size = grid_size
+        self.grid_resolution = float(grid_resolution)
 
         proprio = obs[proprio_obs_group]
         if proprio.ndim != 3 or proprio.shape[1] != history_length:
@@ -217,6 +222,15 @@ class StudentAttentionAME2(nn.Module):
         self._last_map_embedding: torch.Tensor | None = None
         self._last_state_embedding: torch.Tensor | None = None
         self._last_elevation: torch.Tensor | None = None
+        # Persistent-grid (memory) state. Advanced once per env step in ``act`` and
+        # replayed in the PPO update through the grid crop stored in the rollout.
+        self.enable_memory = bool(enable_memory)
+        self.memory_max_age = float(memory_max_age)
+        self.memory_warp_var_gain = float(memory_warp_var_gain)
+        self._grid: PersistentElevationGrid | None = None
+        self._psi_est: torch.Tensor | None = None
+        self._prev_depth: torch.Tensor | None = None
+        self._last_grid: torch.Tensor | None = None
         Normal.set_default_validate_args(False)
 
     # ------------------------------------------------------------------
@@ -240,38 +254,87 @@ class StudentAttentionAME2(nn.Module):
         prop_prev = proprio[:, max(0, proprio.shape[1] - 2), :]
         return depth, depth_age, proprio, prop_latest, prop_prev
 
-    def _student_encode(self, obs: TensorDict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run the geometric front-end and return ``(actor_input, map_emb, elevation)``."""
-        depth, depth_age, proprio, prop_latest, _ = self._extract_inputs(obs)
+    # ------------------------------------------------------------------
+    # persistent grid (memory)
+    # ------------------------------------------------------------------
+    def _ensure_grid(self, batch: int, device: torch.device) -> PersistentElevationGrid:
+        if self._grid is None or self._grid.elev.shape[0] != batch:
+            self._grid = PersistentElevationGrid(
+                batch_size=batch,
+                grid_size=self.grid_size,
+                resolution=self.grid_resolution,
+                device=device,
+                max_age=self.memory_max_age,
+                warp_var_gain=self.memory_warp_var_gain,
+            )
+            self._psi_est = torch.zeros(batch, device=device)
+            self._prev_depth = None
+        return self._grid
+
+    def _memory_advance(self, prop_latest: torch.Tensor, prop_prev: torch.Tensor, depth_flat: torch.Tensor) -> bool:
+        """Warp the grid by the *estimated* displacement; return whether depth is fresh.
+
+        Uses only the displacement estimator's own prediction (no simulator pose, no
+        ground-truth odometry) so the map path stays deployable.
+        """
+        grid = self._ensure_grid(depth_flat.shape[0], depth_flat.device)
+        disp = self.displacement_estimator(prop_latest, prop_prev).detach()
+        self._psi_est = self._psi_est + disp[:, 3]
+        fresh = self._prev_depth is None or bool((depth_flat != self._prev_depth).any())
+        self._prev_depth = depth_flat.detach().clone()
+        grid.accumulate_world(disp[:, 0], disp[:, 1], disp[:, 3], dz_w=disp[:, 2])
+        return fresh
+
+    def _student_encode(
+        self,
+        obs: TensorDict,
+        cached_grid: torch.Tensor | None = None,
+        advance_memory: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run the geometric front-end and return ``(actor_input, map_emb, elevation)``.
+
+        Args:
+            obs: observation batch.
+            cached_grid: ``[B, 3, 11, 17]`` grid crop recorded during ``act``. The PPO
+                update replays minibatches out of order, so the stateful map cannot be
+                recomputed there; the recorded crop keeps train/act consistent.
+            advance_memory: advance + fuse the persistent grid (rollout only).
+        """
+        depth, depth_age, proprio, prop_latest, prop_prev = self._extract_inputs(obs)
 
         angle, d_lidar_base = self.pose_estimator(proprio)
         pitch, roll = angle[:, 0], angle[:, 1]
 
         depth_flat = depth.reshape(depth.shape[0], -1)
+        depth_ranges = depth_flat[:, : self.depth_flat_dim]
         local_elev = self.ray_projection(depth_flat, pitch, roll, d_lidar_base)  # [B, H, W]
 
         valid_mask = (local_elev > self.ray_projection.hole_value + 1e-6).float()
-        # Persistent-grid prior channels.
-        #
-        # The warm-up stage trains the completion head *with* the memory channels, so
-        # the architecture keeps them here for weights/interface compatibility. The
-        # stateful part (advancing the grid once per env step) is not wired into the
-        # PPO update path yet: the update replays minibatches out of order, so the
-        # per-step grid state would have to be stored in the rollout (3x11x17 per
-        # transition, ~110 MB at 2048 envs). Until that lands we feed the zero-fill,
-        # which the network reads as "no memory" - identical in act and update, so
-        # there is no train/deploy mismatch.
-        prior_elev, prior_valid = None, None
+
+        # Memory prior channels (from the persistent map, warped into this frame).
+        fresh = False
+        prior_elev = prior_valid = None
+        if self.enable_memory and cached_grid is None:
+            fresh = self._memory_advance(prop_latest, prop_prev, depth_ranges)
+            prior_elev, prior_valid = self._grid.prior_channels()
+
         elev_in = build_elevation_input(local_elev, valid_mask, prior_elev, prior_valid)
         elevation, log_var = self.elevation_predictor(elev_in)  # [B, H, W] each
 
-        # Crop the teacher-consistent 17x11 window (rows 10:21, cols 7:24).
-        crop = elevation[:, 10:21, 7:24].unsqueeze(1)          # [B, 1, 11, 17]
-        unc = torch.exp(0.5 * log_var)[:, 10:21, 7:24].unsqueeze(1)
-        age = depth_age[:, :1].reshape(-1, 1, 1, 1).expand(-1, 1, 11, 17)
+        # Persist the current prediction, then read the fused map for the encoder.
+        if cached_grid is not None:
+            grid = cached_grid
+        elif self.enable_memory:
+            if advance_memory and fresh:
+                self._grid.fuse(elevation.detach(), log_var.detach(), self._psi_est, valid=valid_mask)
+            grid = self._grid.crop_3ch()                        # [B, 3, 11, 17]
+        else:
+            crop = elevation[:, 10:21, 7:24].unsqueeze(1)       # [B, 1, 11, 17]
+            unc = torch.exp(0.5 * log_var)[:, 10:21, 7:24].unsqueeze(1)
+            age = depth_age[:, :1].reshape(-1, 1, 1, 1).expand(-1, 1, 11, 17)
+            grid = torch.cat([crop, unc, age], dim=1)           # [B, 3, 11, 17]
 
         state_embedding = self.prop_emb(prop_latest)
-        grid = torch.cat([crop, unc, age], dim=1)               # [B, 3, 11, 17]
         map_embedding, _ = self.ame2_encoder(grid, state_embedding)
 
         proprio_feat = proprio.reshape(proprio.shape[0], -1)
@@ -280,10 +343,13 @@ class StudentAttentionAME2(nn.Module):
         self._last_map_embedding = map_embedding
         self._last_state_embedding = state_embedding
         self._last_elevation = elevation
+        self._last_grid = grid.detach()
         return actor_input, map_embedding, elevation
 
-    def _update_distribution(self, obs: TensorDict) -> None:
-        actor_input, _, _ = self._student_encode(obs)
+    def _update_distribution(
+        self, obs: TensorDict, cached_grid: torch.Tensor | None = None, advance_memory: bool = True
+    ) -> None:
+        actor_input, _, _ = self._student_encode(obs, cached_grid=cached_grid, advance_memory=advance_memory)
         mean = self.student_actor(actor_input)
         std = self.std.expand_as(mean) if self.noise_std_type == "scalar" else self.log_std.exp().expand_as(mean)
         self.distribution = Normal(mean, std)
@@ -291,8 +357,13 @@ class StudentAttentionAME2(nn.Module):
     # ------------------------------------------------------------------
     # policy interface
     # ------------------------------------------------------------------
-    def act(self, obs: TensorDict, **kwargs) -> torch.Tensor:
-        self._update_distribution(obs)
+    def act(self, obs: TensorDict, cached_grid: torch.Tensor | None = None, **kwargs) -> torch.Tensor:
+        """Sample an action.
+
+        ``cached_grid`` is used by the PPO update to replay the grid crop recorded
+        during rollout; passing it also suppresses state advancement.
+        """
+        self._update_distribution(obs, cached_grid=cached_grid, advance_memory=cached_grid is None)
         assert self.distribution is not None
         return self.distribution.sample()
 
@@ -322,9 +393,11 @@ class StudentAttentionAME2(nn.Module):
     # ------------------------------------------------------------------
     # supervision accessors (used by the distillation algorithm)
     # ------------------------------------------------------------------
-    def get_student_map_embedding(self, obs: TensorDict) -> torch.Tensor:
-        if self._last_map_embedding is None:
-            _, map_embedding, _ = self._student_encode(obs)
+    def get_student_map_embedding(self, obs: TensorDict, cached_grid: torch.Tensor | None = None) -> torch.Tensor:
+        if cached_grid is not None or self._last_map_embedding is None:
+            _, map_embedding, _ = self._student_encode(
+                obs, cached_grid=cached_grid, advance_memory=False
+            )
             return map_embedding
         return self._last_map_embedding
 
@@ -340,9 +413,12 @@ class StudentAttentionAME2(nn.Module):
     def get_teacher_state_embedding(self, obs: TensorDict) -> torch.Tensor:
         return self.teacher.get_state_embedding(obs)
 
-    def get_student_elevation(self, obs: TensorDict) -> torch.Tensor:
-        if self._last_elevation is None:
-            self._student_encode(obs)
+    def get_student_elevation(
+        self, obs: TensorDict, cached_grid: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """30x30 elevation prediction (supervised by ``elev_full`` GT in stage 4)."""
+        if cached_grid is not None or self._last_elevation is None:
+            self._student_encode(obs, cached_grid=cached_grid, advance_memory=False)
         return self._last_elevation
 
     def get_student_displacement(self, obs: TensorDict) -> torch.Tensor:
@@ -375,7 +451,21 @@ class StudentAttentionAME2(nn.Module):
         return self.distribution.log_prob(actions).sum(dim=-1)
 
     def reset(self, dones: torch.Tensor | None = None) -> None:
-        return None
+        """Clear cached embeddings and reset the persistent grid of terminated envs."""
+        self._last_map_embedding = None
+        self._last_state_embedding = None
+        self._last_elevation = None
+        self._last_grid = None
+        if self._grid is not None and dones is not None:
+            idx = dones.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+            if idx.numel():
+                self._grid.reset(idx)
+                self._psi_est[idx] = 0.0
+                self._prev_depth = None
+
+    def last_grid(self) -> torch.Tensor | None:
+        """Grid crop recorded by the most recent :meth:`act` (for rollout storage)."""
+        return self._last_grid
 
     def get_hidden_states(self):
         return None

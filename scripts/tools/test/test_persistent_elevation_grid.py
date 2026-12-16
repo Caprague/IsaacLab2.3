@@ -88,5 +88,33 @@ cov = float((g.warp_to_current() > -2.5).float().mean())
 print(f"[warp] coverage after +1.0 m = {cov:.4f} (expect <= 1/900)")
 ok &= cov < 0.01
 
+# ---- 8) age: 未再观测的 cell 超过 max_age 后失效 ----
+g = PersistentElevationGrid(batch_size=1, grid_size=gs, resolution=res, device="cpu", max_age=3.0)
+g.fuse(meas.clone(), logvar, torch.zeros(1), valid=(meas > -2.5).float())
+cov0 = float((g.prior_channels()[1] > 0.5).float().mean())
+for _ in range(5):  # 5 帧都不再观测到它
+    g.fuse(torch.full_like(meas, -3.0), logvar, torch.zeros(1), valid=torch.zeros_like(meas))
+cov1 = float((g.prior_channels()[1] > 0.5).float().mean())
+print(f"[age] coverage {cov0:.4f} -> {cov1:.4f} after 5 idle fusions (expect 0)")
+ok &= cov0 > 0.0 and cov1 == 0.0
+
+# ---- 9) 方差随位移膨胀(先验更"不确定") ----
+g = PersistentElevationGrid(batch_size=1, grid_size=gs, resolution=res, device="cpu", warp_var_gain=2.0)
+g.elev.fill_(-0.3)
+g.var.fill_(1e-4)
+v0 = float(g.var.mean())
+for _ in range(10):
+    g.accumulate_world(torch.tensor([0.05]), torch.tensor([0.0]), torch.tensor([0.0]), dz_w=torch.tensor([0.0]))
+v1 = float(g.var.mean())
+print(f"[var inflation] {v0:.2e} -> {v1:.2e} (expect growth)")
+ok &= v1 > v0 * 2
+
+# ---- 10) 3 通道 crop 形状与取值域 ----
+g = PersistentElevationGrid(batch_size=2, grid_size=gs, resolution=res, device="cpu")
+g.elev.fill_(-0.3); g.var.fill_(0.01); g.age.fill_(1.0)
+c3 = g.crop_3ch()
+print(f"[crop3] shape={tuple(c3.shape)} elev~{float(c3[:,0].mean()):+.2f} unc~{float(c3[:,1].mean()):.2f} age~{float(c3[:,2].mean()):.2f}")
+ok &= tuple(c3.shape) == (2, 3, 11, 17) and 0.0 <= float(c3[:, 2].min()) and float(c3[:, 2].max()) <= 1.0
+
 print("RESULT:", "PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

@@ -53,6 +53,8 @@ class PersistentElevationGrid(nn.Module):
         hole_value: float = LIVOX_HOLE,
         device: torch.device | str = "cpu",
         tau_min: float = 0.5,
+        max_age: float = 15.0,
+        warp_var_gain: float = 0.5,
     ) -> None:
         super().__init__()
         self.grid_size = int(grid_size)
@@ -63,6 +65,12 @@ class PersistentElevationGrid(nn.Module):
         self.init_var = float(init_var)
         self.hole_value = float(hole_value)
         self.tau_min = float(tau_min)
+        # Cells older than ``max_age`` depth frames are treated as unknown again, so a
+        # cell observed once at the very beginning cannot block the map forever.
+        self.max_age = float(max_age)
+        # Variance inflation per metre of accumulated base motion: the warp (dead
+        # reckoned) becomes less trustworthy the further the base has moved.
+        self.warp_var_gain = float(warp_var_gain)
 
         self.register_buffer(
             "elev",
@@ -84,6 +92,12 @@ class PersistentElevationGrid(nn.Module):
         # *relative to the base*, so a vertical base motion shifts every stored
         # value: z_now = z_anchor - (base_z_now - base_z_anchor).
         self.register_buffer("dz_g", torch.zeros(batch_size, device=device), persistent=True)
+        # Depth-frame age of every cell (number of fusions since it was last written).
+        self.register_buffer(
+            "age",
+            torch.full((batch_size, 1, grid_size, grid_size), 1.0e4, device=device),
+            persistent=True,
+        )
         self.register_buffer("yaw0", torch.zeros(batch_size, device=device), persistent=True)
 
     # ------------------------------------------------------------------
@@ -105,6 +119,13 @@ class PersistentElevationGrid(nn.Module):
         self.dpsi = wrap_angle(self.dpsi + dyaw_w)
         if dz_w is not None:
             self.dz_g += dz_w
+        # Dead-reckoning uncertainty grows with the distance travelled since the
+        # anchor: inflate the stored variance so a fresh measurement wins more
+        # easily and stale cells lose their "certain" status.
+        if self.warp_var_gain > 0.0:
+            dist2 = dx_w * dx_w + dy_w * dy_w + (dz_w * dz_w if dz_w is not None else 0.0)
+            self.var += (self.warp_var_gain**2) * dist2.view(-1, 1, 1, 1)
+            self.var.clamp_(max=self.init_var)
 
     @torch.no_grad()
     def warp_to_current(self) -> torch.Tensor:
@@ -199,8 +220,10 @@ class PersistentElevationGrid(nn.Module):
                 p_meas[better] = prec_eff / (prec_eff + prec_prior + eps)
             take = (torch.rand_like(p_meas) < p_meas) & obs_mask
 
+            warped_age = self._warp_age()
             self.elev.copy_(torch.where(take, local_elev.detach(), warped_elev))
             self.var.copy_(torch.where(take, r_eff, self.var))
+            self.age.copy_(torch.where(take, torch.zeros_like(warped_age), warped_age + 1.0).clamp_(max=1.0e4))
 
             # Re-anchor to the current pose.
             self.yaw0.copy_(wrap_angle(base_yaw_world))
@@ -214,6 +237,26 @@ class PersistentElevationGrid(nn.Module):
 
     @torch.no_grad()
     @torch.no_grad()
+    def _warp_age(self) -> torch.Tensor:
+        """Nearest-neighbour warp of the age field into the current base frame."""
+        gs = self.grid_size
+        res = self.resolution
+        device = self.elev.device
+        centers = self.x_min + (torch.arange(gs, device=device) + 0.5) * res
+        gx = centers.view(1, -1).expand(gs, gs)
+        gy = centers.view(-1, 1).expand(gs, gs)
+        c = torch.cos(self.dpsi).view(-1, 1, 1)
+        s = torch.sin(self.dpsi).view(-1, 1, 1)
+        xg = c * gx.unsqueeze(0) - s * gy.unsqueeze(0) + self.dx_g.view(-1, 1, 1)
+        yg = s * gx.unsqueeze(0) + c * gy.unsqueeze(0) + self.dy_g.view(-1, 1, 1)
+        ix = (xg - self.x_min) / res - 0.5
+        iy = (yg - self.y_min) / res - 0.5
+        x_norm = (2.0 * ix + 1.0) / gs - 1.0
+        y_norm = (2.0 * iy + 1.0) / gs - 1.0
+        sample = torch.stack([x_norm, y_norm], dim=-1)
+        return F.grid_sample(self.age, sample, mode="nearest", padding_mode="zeros", align_corners=False)
+
+    @torch.no_grad()
     def prior_channels(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Warped prior as ``(elev [B,1,gs,gs], valid [B,1,gs,gs])``.
 
@@ -221,13 +264,53 @@ class PersistentElevationGrid(nn.Module):
         ``valid`` channel is a 0/1 mask so the U-Net can decide when to trust it.
         """
         warped = self.warp_to_current()
-        valid = (warped > self.hole_value + 0.5).to(warped.dtype)
-        return warped, valid
+        valid = (warped > self.hole_value + 0.5) & (self._warp_age() <= self.max_age)
+        return warped, valid.to(warped.dtype)
 
     def fused(self) -> torch.Tensor:
         """Current-pose view of the fused map (detached), ``[B,1,gs,gs]``."""
         with torch.no_grad():
             return self.warp_to_current()
+
+    @torch.no_grad()
+    def crop_3ch(self) -> torch.Tensor:
+        """Current-pose crop ``[B, 3, 11, 17]`` = (elev, sqrt(var), normalized age).
+
+        This is the tensor the AME-2 encoder consumes (design §4.5). ``age`` is
+        normalised to [0, 1] by ``max_age`` so the encoder sees a bounded channel.
+        """
+        warped = self.warp_to_current()
+        warped_var = F.grid_sample(
+            self.var,
+            self._sample_grid(),
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=False,
+        )
+        warped_age = self._warp_age()
+        unc = warped_var.clamp_min(1e-6).sqrt()
+        age_n = (warped_age / max(self.max_age, 1e-6)).clamp(0.0, 1.0)
+        stacked = torch.cat([warped, unc, age_n], dim=1)
+        return stacked[:, :, 10:21, 7:24]
+
+    @torch.no_grad()
+    def _sample_grid(self) -> torch.Tensor:
+        """Normalised sampling grid of the current base frame in anchor coordinates."""
+        gs = self.grid_size
+        res = self.resolution
+        device = self.elev.device
+        centers = self.x_min + (torch.arange(gs, device=device) + 0.5) * res
+        gx = centers.view(1, -1).expand(gs, gs)
+        gy = centers.view(-1, 1).expand(gs, gs)
+        c = torch.cos(self.dpsi).view(-1, 1, 1)
+        s = torch.sin(self.dpsi).view(-1, 1, 1)
+        xg = c * gx.unsqueeze(0) - s * gy.unsqueeze(0) + self.dx_g.view(-1, 1, 1)
+        yg = s * gx.unsqueeze(0) + c * gy.unsqueeze(0) + self.dy_g.view(-1, 1, 1)
+        ix = (xg - self.x_min) / res - 0.5
+        iy = (yg - self.y_min) / res - 0.5
+        x_norm = (2.0 * ix + 1.0) / gs - 1.0
+        y_norm = (2.0 * iy + 1.0) / gs - 1.0
+        return torch.stack([x_norm, y_norm], dim=-1)
 
     def crop_17x11(self) -> torch.Tensor:
         """Crop the current pose grid to the 17x11 teacher-consistent window.
@@ -251,6 +334,7 @@ class PersistentElevationGrid(nn.Module):
         self.dy_g[idx] = 0.0
         self.dpsi[idx] = 0.0
         self.dz_g[idx] = 0.0
+        self.age[idx] = 1.0e4
         self.yaw0[idx] = 0.0
 
 
