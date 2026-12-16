@@ -409,3 +409,15 @@
 
 - **项目迁移**：初步完成 IsaacLab 2.2 项目内容向 IsaacLab 2.3 的迁移
 - **依赖修复**：修复 `flatdict` 安装冲突问题
+
+## 2026-12-16
+
+### 云端环境：安装 sms-notify 技能
+
+- 技能来源：本机 `~/.codex/skills/sms-notify`（`@chinamobileinternet/sms-notify`，纯 Node 实现，无 npm 依赖）。
+- 云端缺失 Node → 本机经代理 `127.0.0.1:17890` 下载 `node-v22.16.0-linux-x64`，上传解压到 `/root/.local/node`，
+  `/usr/local/bin/{node,npm,npx,corepack}` 软链；随后删除上传的安装包。
+- 技能安装位置：`/root/.codex/skills/sms-notify/`（SKILL.md + scripts + 授权 json，json 权限 600）。
+- 端到端验证：`node scripts/send.cjs "<内容>" --channel codex` 在云端成功取 token 并发送。
+  ⚠️ 注意 `send.cjs` **没有 `--help`**，任何第一个参数都会被当成短信正文直接发送。
+- 用途：云端长任务（预热/stage4）结束后可用它给用户手机发短信通知。

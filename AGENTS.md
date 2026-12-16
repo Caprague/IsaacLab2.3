@@ -539,6 +539,10 @@ bash scripts/train-cmd/Go2-Attention-Mid360Depth-10Hz/GPUFree_4090_24g/run_stage
   进度看 `/tmp/isaaclab/logs/isaaclab_*.log` 里的 `env_XXXX`。
 - checkpoint 兼容矩阵：`v1–v3`(2ch，已废) / `v4`(2ch) / 记忆版(4ch，需 `--init_checkpoint` 热启动)。
 - 训练完成后先 `diag` 再上 stage4；不要拿未验收的 warmup 权重开蒸馏。
+- **短信通知**：云端已装 `sms-notify` 技能（`/root/.codex/skills/sms-notify`，Node v22.16.0 在
+  `/usr/local/bin/node`）。长训练/蒸馏结束后可执行
+  `cd /root/.codex/skills/sms-notify && node scripts/send.cjs "<内容>" --channel codex`
+  通知用户；⚠️ `send.cjs` **没有 `--help`**，第一个参数就是短信正文，误用会造成真实短信。
 
 ## 9.13 已知坑（历史教训，勿重犯）
 
