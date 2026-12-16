@@ -12,7 +12,7 @@ rem written next to the project folder and excludes Git metadata, the external
 rem Isaac Sim link, regenerable caches and the training data under logs/rsl_rl.
 rem The (empty) directory logs/rsl_rl is preserved.
 rem
-rem Requires only built-in tools: robocopy, tar (bsdtar), certutil, powershell.
+rem Requires: robocopy, 7-Zip (7z.exe), certutil, powershell.
 rem
 rem Usage:
 rem   generate_zip.bat
@@ -107,9 +107,18 @@ if errorlevel 1 (
     goto fail
 )
 
-where tar >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] Missing command: tar 1>&2
+rem Resolve 7-Zip: SEVENZIP override, then PATH "7z", then Program Files.
+set "SZ="
+if defined SEVENZIP (
+    if exist "%SEVENZIP%" set "SZ=%SEVENZIP%"
+)
+if not defined SZ (
+    for /f "delims=" %%P in ('where 7z 2^>nul') do if not defined SZ set "SZ=%%P"
+)
+if not defined SZ if exist "%ProgramFiles%\7-Zip\7z.exe" set "SZ=%ProgramFiles%\7-Zip\7z.exe"
+if not defined SZ if exist "%ProgramFiles(x86)%\7-Zip\7z.exe" set "SZ=%ProgramFiles(x86)%\7-Zip\7z.exe"
+if not defined SZ (
+    echo [ERROR] 7-Zip (7z.exe) not found. Install 7-Zip or set SEVENZIP to its path. 1>&2
     goto fail
 )
 where robocopy >nul 2>nul
@@ -212,7 +221,7 @@ if "%DRY_RUN%"=="1" (
 )
 
 rem ---------------------------------------------------------------------------
-rem Create the ZIP (tar/bsdtar; zip:compression-level mirrors zip -0..-9)
+rem Create the ZIP via 7-Zip (-tzip -mx=N, level 0-9)
 rem ---------------------------------------------------------------------------
 for %%I in ("%OUTPUT_PATH%") do set "OUTPUT_DIR=%%~dpI"
 if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%" >nul 2>nul
@@ -220,27 +229,27 @@ if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%" >nul 2>nul
 set "TEMP_ZIP=%OUTPUT_PATH%.tmp.%RANDOM%.zip"
 for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()"`) do set "START_SECONDS=%%S"
 
-set "TAR_RC=1"
+set "SZ_RC=1"
 if "%NO_ROOT_FOLDER%"=="1" goto zip_without_root
 pushd "%STAGING_PARENT%"
-tar -c --format zip -f "%TEMP_ZIP%" --options zip:compression-level=%COMPRESSION_LEVEL% "%PROJECT_NAME%"
-set "TAR_RC=!ERRORLEVEL!"
+"%SZ%" a -tzip -mx=%COMPRESSION_LEVEL% -y "%TEMP_ZIP%" "%PROJECT_NAME%"
+set "SZ_RC=!ERRORLEVEL!"
 popd
 goto zip_written
 
 :zip_without_root
 pushd "%STAGED_PROJECT%"
-tar -c --format zip -f "%TEMP_ZIP%" --options zip:compression-level=%COMPRESSION_LEVEL% .
-set "TAR_RC=!ERRORLEVEL!"
+"%SZ%" a -tzip -mx=%COMPRESSION_LEVEL% -y "%TEMP_ZIP%" .
+set "SZ_RC=!ERRORLEVEL!"
 popd
 
 :zip_written
-if not "%TAR_RC%"=="0" (
-    echo [ERROR] Failed to create the ZIP, tar exit code: %TAR_RC% 1>&2
+if not "!SZ_RC!"=="0" (
+    echo [ERROR] Failed to create the ZIP, 7-Zip exit code: !SZ_RC! 1>&2
     goto fail
 )
 
-tar -tf "%TEMP_ZIP%" >nul 2>nul
+"%SZ%" t -tzip "%TEMP_ZIP%" >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] ZIP integrity check failed. 1>&2
     goto fail

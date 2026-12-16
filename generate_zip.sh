@@ -11,6 +11,9 @@
 # 默认输出到项目父目录，并排除 Git 元数据、外部 Isaac Sim 软链接、
 # 可再生成缓存和 logs/rsl_rl 下的训练内容。logs/rsl_rl/ 空目录会保留。
 #
+# 依赖: rsync + 7-Zip（7z/7zz/7za，或用 SEVENZIP 指定路径）。
+#       Windows 侧 generate_zip.bat 使用同款 7-Zip，保证两端打包行为一致。
+#
 # 用法:
 #   ./generate_zip.sh
 #   ./generate_zip.sh --output /path/to/project.zip
@@ -93,12 +96,27 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-for dependency in rsync zip unzip sha256sum find du realpath; do
+for dependency in rsync sha256sum find du realpath; do
     if ! command -v "$dependency" &>/dev/null; then
         echo "[ERROR] 缺少命令: $dependency" >&2
         exit 1
     fi
 done
+
+# 解析 7-Zip（优先 $SEVENZIP，其次 7z/7zz/7za）；两端统一用 7-Zip 以消除 Info-ZIP/bsdtar 行为差异
+SEVENZIP_CMD=""
+if [[ -n "${SEVENZIP:-}" ]] && { [[ -x "$SEVENZIP" ]] || command -v "$SEVENZIP" &>/dev/null; }; then
+    SEVENZIP_CMD="$SEVENZIP"
+fi
+if [[ -z "$SEVENZIP_CMD" ]]; then
+    for _c in 7z 7zz 7za; do
+        if command -v "$_c" &>/dev/null; then SEVENZIP_CMD="$(command -v "$_c")"; break; fi
+    done
+fi
+if [[ -z "$SEVENZIP_CMD" ]]; then
+    echo "[ERROR] 未找到 7-Zip（7z/7zz/7za）。请安装 p7zip-full 或 7-Zip，或用 SEVENZIP 指定可执行文件路径。" >&2
+    exit 1
+fi
 
 if [[ ! "$COMPRESSION_LEVEL" =~ ^[0-9]$ ]]; then
     echo "[ERROR] 压缩级别必须是 0-9 的整数: $COMPRESSION_LEVEL" >&2
@@ -193,16 +211,16 @@ START_SECONDS="$SECONDS"
 if [[ "$NO_ROOT_FOLDER" == true ]]; then
     (
         cd "$STAGED_PROJECT"
-        zip -q -r -y "-$COMPRESSION_LEVEL" "$TEMP_ZIP" .
+        "$SEVENZIP_CMD" a -tzip -mx="$COMPRESSION_LEVEL" -y "$TEMP_ZIP" . >/dev/null
     )
 else
     (
         cd "$STAGING_PARENT"
-        zip -q -r -y "-$COMPRESSION_LEVEL" "$TEMP_ZIP" "$PROJECT_NAME"
+        "$SEVENZIP_CMD" a -tzip -mx="$COMPRESSION_LEVEL" -y "$TEMP_ZIP" "$PROJECT_NAME" >/dev/null
     )
 fi
 
-if ! unzip -tqq "$TEMP_ZIP" >/dev/null; then
+if ! "$SEVENZIP_CMD" t -tzip "$TEMP_ZIP" >/dev/null 2>&1; then
     echo "[ERROR] ZIP 完整性检查失败。" >&2
     exit 1
 fi
