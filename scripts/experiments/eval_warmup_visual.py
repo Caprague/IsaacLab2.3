@@ -142,6 +142,17 @@ def _finite(pts: torch.Tensor) -> torch.Tensor:
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlBaseRunnerCfg):
     env_cfg.scene.num_envs = args_cli.num_envs
+
+    # === 评估专用：关闭地形等级课程，随机地形排布（覆盖全部难度）===
+    terrain_cfg = getattr(env_cfg.scene, "terrain", None)
+    if terrain_cfg is not None:
+        gen = getattr(terrain_cfg, "terrain_generator", None)
+        if gen is not None:
+            gen.curriculum = False
+        if hasattr(terrain_cfg, "max_init_terrain_level"):
+            terrain_cfg.max_init_terrain_level = None
+        print("[INFO] terrain curriculum disabled; max_init_terrain_level=None (random terrains)", flush=True)
+
     env = gym.make(args_cli.task, cfg=env_cfg)
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
     device = env.unwrapped.device
